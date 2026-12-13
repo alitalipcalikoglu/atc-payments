@@ -22,9 +22,16 @@ event-forwarding state; a 503 carries only the generic `a dependency is not read
 
 ## Graceful shutdown
 `SIGTERM`: timers stop, HTTP drains (a Stripe call ends within `STRIPE_TIMEOUT_MS`), the outbox
-delivery in progress finishes, audit flush, database closes. Force exit 30 s; PM2 `kill_timeout`
-35 s. Idempotency keys left in progress by a crash are released on the next start; the derived
-Stripe key makes the client's retry safe.
+delivery in progress finishes, the operational-event publisher closes, `audit.drain({ timeoutMs:
+AUDIT_DRAIN_MS })` keeps delivering `audit_outbox` with backoff until it is empty or the budget is
+spent, `audit.close()` makes one last request per pending batch, the database closes, exit 0. Nothing
+is lost when the drain runs out: the rows stay in `audit_outbox` for the next start. The force-exit
+budget is derived, not fixed: `Config.forceExitMs` = reconciliation budget (25 000, the longest
+request) + 2 × `STRIPE_TIMEOUT_MS` (the pair of calls a reconciliation may still have in flight) +
+`WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 margin = 85 000 ms by default; PM2 `kill_timeout` is
+90 000 ms and must stay above it (`test/shutdown.test.js` checks the default). An unhandled rejection
+runs the same steps and exits 1. Idempotency keys left in progress by a crash are released on the
+next start; the derived Stripe key makes the client's retry safe.
 
 ## Resource limits
 `BODY_LIMIT` 256 KiB (webhook events), `RATE_LIMIT_MAX` 600/min per key, amounts `MIN_AMOUNT` -

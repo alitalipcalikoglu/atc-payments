@@ -35,6 +35,7 @@
  * @property {number} rateLimitMax
  * @property {StripeSettings} stripe
  * @property {{ url: string, apiKey: string, timeoutMs: number }|null} webhookOut
+ * @property {number} auditDrainMs  Budget for delivering the audit backlog at shutdown (`AUDIT_DRAIN_MS`).
  * @property {{ currencies: string[], minAmount: number, maxAmount: number, idempotencyHours: number, eventRetentionDays: number, outboxMs: number, outboxMaxAttempts: number }} limits
  */
 

@@ -25,6 +25,7 @@ export class DurableAudit {
       target,
       outbox: {
         pending: (limit) => store.auditPending(limit),
+        count: () => store.auditBacklog(),
         markSent: (ids) => store.auditMarkSent(ids, now()),
         purge: () => store.auditPurge(now() - retentionDays * 86_400_000),
       },
@@ -47,5 +48,9 @@ export class DurableAudit {
 
   start() { this.client.start(); }
   flush() { return this.client.flush(); }
+  /** Pending rows in `audit_outbox` (the outbox's own count, not one batch). */
+  pendingCount() { return this.client.pendingCount(); }
+  /** @param {{ timeoutMs?: number }} [o] */
+  drain(o) { return this.client.drain(o); }
   close() { return this.client.close(); }
 }

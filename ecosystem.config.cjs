@@ -19,7 +19,10 @@ module.exports = {
       max_memory_restart: '300M',
       wait_ready: true,         // process.send('ready') after listen()
       listen_timeout: 10000,
-      kill_timeout: 35000,      // SIGTERM: HTTP drains (Stripe calls end within STRIPE_TIMEOUT_MS), outbox delivery finishes; force-exit at 30 s
+      // SIGTERM: timers stop → HTTP drains → outbox delivery finishes → audit drain → close. Must exceed the service's own
+      // force-exit (Config.forceExitMs = reconciliation budget 25 000 + 2 × STRIPE_TIMEOUT_MS + WEBHOOK_OUT_TIMEOUT_MS
+      // + AUDIT_DRAIN_MS + 5000 margin = 25 000 + 40 000 + 10 000 + 5 000 + 5 000 = 85 000 ms with the default .env).
+      kill_timeout: 90000,
       merge_logs: true,
       env: { NODE_ENV: 'production' },
     },

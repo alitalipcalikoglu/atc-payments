@@ -9,6 +9,8 @@ export { ConfigError };
 /** Validated service configuration. Build with {@link Config.fromEnv}. */
 export class Config {
   static MIN_SECRET_LENGTH = 32;
+  /** Room for the close calls (server, publishers, database) after the longest operation and the audit drain. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
   static CURRENCY_PATTERN = /^[a-z]{3}$/;
 
   /** @param {import('./types.js').ConfigValues} v */
@@ -26,8 +28,20 @@ export class Config {
     this.rateLimitMax = v.rateLimitMax;
     this.stripe = v.stripe;
     this.webhookOut = v.webhookOut;
+    this.auditDrainMs = v.auditDrainMs;
     this.limits = Object.freeze({ ...v.limits, currencies: Object.freeze([...v.limits.currencies]) });
     Object.freeze(this);
+  }
+
+  /**
+   * Force-exit budget of a graceful shutdown. The longest request is a reconciliation: it stops
+   * starting payments after `reconcileBudgetMs` but the pair of Stripe calls already running may take
+   * `2 * STRIPE_TIMEOUT_MS` more; an outbox delivery in flight adds `WEBHOOK_OUT_TIMEOUT_MS`; then the
+   * audit drain budget and a margin for the close calls. PM2's `kill_timeout` must exceed it.
+   * @param {number} reconcileBudgetMs
+   */
+  forceExitMs(reconcileBudgetMs) {
+    return reconcileBudgetMs + 2 * this.stripe.timeoutMs + (this.webhookOut?.timeoutMs ?? 0) + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS;
   }
 
   /** @param {NodeJS.ProcessEnv} [env] @returns {Config} */
@@ -53,6 +67,7 @@ export class Config {
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 600, { min: 1 }),
       stripe: Config.#parseStripe(r),
       webhookOut: Config.#parseWebhookOut(r),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       limits: {
         currencies,
         minAmount: r.integer('MIN_AMOUNT', 50, { min: 1 }),

@@ -31,3 +31,20 @@ test('durable audit: events are rows first; a restart still delivers them; sent 
   const off = new DurableAudit({ AuditClient, target: null, store, retentionDays: 1 });
   assert.equal(off.record({ action: 'x' }), false, 'audit not configured: nothing is stored');
 });
+
+test('durable audit: drain delivers the whole backlog within its budget, close makes one bounded attempt, pendingCount is the outbox count', async () => {
+  const db = new Database(':memory:');
+  const store = new PaymentStore(db);
+  let calls = 0;
+  const flaky = new DurableAudit({ AuditClient: /** @type {any} */ (class extends AuditClient { constructor(/** @type {any} */ o) { super({ ...o, batchSize: 1, logger: silent, sleep: async () => {}, fetch: async () => new Response('{}', { status: ++calls === 1 ? 503 : 200 }) }); } }), target, store, retentionDays: 1 });
+  for (let i = 0; i < 3; i++) flaky.record({ action: `e${i}` });
+  assert.equal(flaky.pendingCount(), 3, 'the outbox count, not one batch');
+  assert.deepEqual(await flaky.drain({ timeoutMs: 5_000 }), { pending: 0, timedOut: false });
+  assert.equal(flaky.pendingCount(), 0);
+  const down = new DurableAudit({ AuditClient: /** @type {any} */ (class extends AuditClient { constructor(/** @type {any} */ o) { super({ ...o, logger: silent, sleep: async () => {}, fetch: async () => { calls++; throw new Error('down'); } }); } }), target, store, retentionDays: 1 });
+  down.record({ action: 'late' });
+  calls = 0;
+  await down.close();
+  assert.deepEqual([calls, down.pendingCount()], [1, 1], 'close: one request, the row stays for the next start');
+  db.close();
+});

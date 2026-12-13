@@ -74,13 +74,15 @@ export class Application {
       this.publishing = this.service.publishDue(this.publisher).catch((err) => app.log.error({ err }, 'outbox delivery failed')).finally(() => { busy = false; });
     };
     const { shutdown } = Lifecycle.install({
-      forceExitMs: 30_000,
+      // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.
+      forceExitMs: config.forceExitMs(PaymentService.RECONCILE_BUDGET_MS),
       log: app.log,
       steps: [
         () => { for (const t of this.timers) clearInterval(t); },
         () => this.app?.close(),
         () => this.publishing,
         () => this.ops.close(),
+        async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; it stays in audit_outbox for the next start'); },
         () => this.audit.close(),
         () => this.db.close(),
       ],
