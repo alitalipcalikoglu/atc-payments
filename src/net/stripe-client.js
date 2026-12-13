@@ -51,14 +51,62 @@ export class StripeClient {
   }
 
   /**
-   * @param {{ amount: number, currency: string, description?: string, receiptEmail?: string|null, metadata: Record<string, string> }} p
+   * With `paymentMethod` the intent is confirmed here, off-session, against a saved method of
+   * `customer` (no redirect-based methods, there is no browser to send anywhere). `captureMethod`
+   * `manual` authorises only; {@link capturePaymentIntent} takes the money later.
+   * @param {{ amount: number, currency: string, description?: string, receiptEmail?: string|null, metadata: Record<string, string>, customer?: string|null, paymentMethod?: string|null, captureMethod?: 'automatic'|'manual' }} p
    * @param {string} idempotencyKey
    */
   createPaymentIntent(p, idempotencyKey) {
+    const offSession = Boolean(p.paymentMethod);
     return this.#call('POST', '/v1/payment_intents', {
       amount: p.amount, currency: p.currency, description: p.description || undefined, receipt_email: p.receiptEmail || undefined,
-      metadata: p.metadata, automatic_payment_methods: { enabled: true },
+      metadata: p.metadata, customer: p.customer || undefined, payment_method: p.paymentMethod || undefined,
+      capture_method: p.captureMethod === 'manual' ? 'manual' : undefined,
+      ...(offSession ? { confirm: 'true', off_session: 'true', automatic_payment_methods: { enabled: true, allow_redirects: 'never' } } : { automatic_payment_methods: { enabled: true } }),
     }, idempotencyKey);
+  }
+
+  /** Capture an authorised intent, all of it or `amount` (the rest is released). @param {string} id @param {number|undefined} amount @param {string} idempotencyKey */
+  capturePaymentIntent(id, amount, idempotencyKey) {
+    return this.#call('POST', `/v1/payment_intents/${encodeURIComponent(id)}/capture`, { amount_to_capture: amount }, idempotencyKey);
+  }
+
+  /** @param {{ email?: string|null, name?: string|null, metadata: Record<string, string> }} c @param {string} idempotencyKey */
+  createCustomer(c, idempotencyKey) {
+    return this.#call('POST', '/v1/customers', { email: c.email || undefined, name: c.name || undefined, metadata: c.metadata }, idempotencyKey);
+  }
+
+  /** A SetupIntent the browser confirms to save a payment method for later off-session use. @param {string} customer @param {Record<string, string>} metadata @param {string} idempotencyKey */
+  createSetupIntent(customer, metadata, idempotencyKey) {
+    return this.#call('POST', '/v1/setup_intents', { customer, usage: 'off_session', metadata, automatic_payment_methods: { enabled: true } }, idempotencyKey);
+  }
+
+  /** Saved payment methods of a customer (first 100). @param {string} customer @returns {Promise<any[]>} */
+  async listPaymentMethods(customer) {
+    const list = await this.#call('GET', `/v1/customers/${encodeURIComponent(customer)}/payment_methods?limit=100`);
+    return Array.isArray(list.data) ? list.data : [];
+  }
+
+  /** @param {string} id */
+  retrievePaymentMethod(id) {
+    return this.#call('GET', `/v1/payment_methods/${encodeURIComponent(id)}`);
+  }
+
+  /** Unlink a payment method from its customer; it can no longer be charged. @param {string} id */
+  detachPaymentMethod(id) {
+    return this.#call('POST', `/v1/payment_methods/${encodeURIComponent(id)}/detach`, {});
+  }
+
+  /** The newest payouts (one page, up to 100). @returns {Promise<any[]>} */
+  async listPayouts(limit = 100) {
+    const list = await this.#call('GET', `/v1/payouts?limit=${limit}`);
+    return Array.isArray(list.data) ? list.data : [];
+  }
+
+  /** Available and pending balance per currency. */
+  retrieveBalance() {
+    return this.#call('GET', '/v1/balance');
   }
 
   /**

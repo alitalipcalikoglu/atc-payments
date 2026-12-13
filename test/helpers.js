@@ -34,7 +34,7 @@ export function testService(fake, overrides = {}, o = {}) {
   return { config, db, store, service };
 }
 
-/** @param {FakeStripe|null} fake @param {Record<string, string>} [overrides] @param {object} [deps] @param {{ now?: () => number }} [o] */
+/** @param {FakeStripe|null} fake @param {Record<string, string>} [overrides] @param {object} [deps] @param {{ now?: () => number, ops?: any }} [o] */
 export async function buildApp(fake, overrides, deps = {}, o = {}) {
   const t = testService(fake, overrides, { ...o, audit: /** @type {any} */ (deps).audit });
   const app = await new PaymentsApi({ ...t, version: readServiceVersion(import.meta.url), ...deps }).build();

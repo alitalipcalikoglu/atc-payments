@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: atc-payments
-  version: "1.0.0"
+  version: "1.1.0"
   description: >
     Payments through Stripe's REST API (no SDK). A payment is a Stripe PaymentIntent: create it
     here, confirm it in the browser with the returned `clientSecret` (Stripe.js), and Stripe's
@@ -9,7 +9,12 @@ info:
     partially_refunded → refunded (or canceled). Every money movement is appended to the ledger
     once; every change queues an event for atc-webhook-out (`payment.created`, `payment.failed`,
     `payment.processing`, `payment.succeeded`, `payment.canceled`, `payment.refunded`,
-    `refund.succeeded`, `refund.failed`, `refund.canceled`).
+    `refund.succeeded`, `refund.failed`, `refund.canceled`). Saved customers charge a stored payment
+    method off-session (`customerId` + `paymentMethodId`); `capture: manual` authorises first and
+    `POST /v1/payments/{id}/capture` takes the money later (state `requires_capture`). Alerts:
+    `dispute.evidence_due` once per dispute inside `DISPUTE_WARN_HOURS`, `webhook.silent` when payments
+    are created but no webhook arrives for `WEBHOOK_SILENCE_MINUTES`. Payouts are mirrored every
+    `PAYOUT_SYNC_MINUTES`; `GET /v1/balance` compares the provider balance with the ledger.
 
 
     Creates and refunds need an `Idempotency-Key` header (8-255 characters of letters, digits and
@@ -20,7 +25,7 @@ info:
 
     Auth: `Authorization: Bearer <api-key>` on every `/v1/*` and `/metrics` route except the
     webhook. Roles: `read` (payments, ledger, provider events, stats) and `write` (also create,
-    cancel, sync, refund). With `STRIPE_SECRET_KEY` empty the provider is disabled (`503
+    cancel, sync, capture, refund, customers, detach). With `STRIPE_SECRET_KEY` empty the provider is disabled (`503
     PROVIDER_DISABLED`); with `STRIPE_WEBHOOK_SECRET` empty the webhook answers `503`.
 servers:
   - url: /
@@ -32,6 +37,8 @@ tags:
   - name: ledger
   - name: webhooks
   - name: disputes
+  - name: customers
+  - name: payouts
   - name: stats
   - name: ops
 paths:
@@ -146,7 +153,10 @@ paths:
     post:
       operationId: atc-payments.payments.create
       summary: Create a payment (write; Idempotency-Key required)
-      description: Creates a Stripe PaymentIntent with automatic payment methods. Confirm it in the browser with `clientSecret`; the outcome arrives by webhook. `clientSecret` is only in this response (and its replays).
+      description: >-
+        Creates a Stripe PaymentIntent with automatic payment methods. Confirm it in the browser with `clientSecret`; the outcome arrives by webhook. `clientSecret` is only in this response (and its replays).
+        With `customerId` and `paymentMethodId` the intent is confirmed here, off-session, against the saved method: the answer is final (`succeeded`, `requires_capture`, or `402 PROVIDER_DECLINED`) and there is nothing to confirm in a browser.
+        `capture: manual` only authorises; the payment waits in `requires_capture` for `POST /v1/payments/{id}/capture` (Stripe releases an authorisation nobody captured within seven days).
       tags: [payments]
       parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
       requestBody:
@@ -163,9 +173,12 @@ paths:
                 description: { type: string, maxLength: 500 }
                 customerEmail: { type: string, maxLength: 254, description: Stripe sends the receipt here. }
                 metadata: { type: object, maxProperties: 20, additionalProperties: { type: string, maxLength: 500 }, description: "Keys 1-40 of letters, digits, `_.-`, not starting with `atc_`." }
+                customerId: { type: string, pattern: "^cst_[0-9a-z]{6,12}[0-9a-f]{16}$", description: A saved customer; the payment is attached to its Stripe Customer and the receipt goes to its e-mail unless `customerEmail` is given. }
+                paymentMethodId: { type: string, pattern: "^pm_[A-Za-z0-9]{6,64}$", description: "A method saved on `customerId` (needs it): charge it off-session now." }
+                capture: { type: string, enum: [automatic, manual], default: automatic, description: "`manual` authorises only; capture later." }
       responses:
         "201":
-          description: Created (or replayed; see `Idempotent-Replayed`).
+          description: Created (or replayed; see `Idempotent-Replayed`). `clientSecret` is empty for an off-session payment.
           headers:
             idempotent-replayed: { schema: { type: string, enum: ["true", "false"] } }
           content:
@@ -175,6 +188,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "402": { description: "`PROVIDER_DECLINED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: "`CUSTOMER_NOT_FOUND`, or `PAYMENT_METHOD_NOT_FOUND` (not saved on that customer).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "409": { $ref: "#/components/responses/Conflict" }
         "422": { description: "`PROVIDER_REJECTED`: Stripe refused the request.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "502": { $ref: "#/components/responses/ProviderError" }
@@ -186,6 +200,7 @@ paths:
       parameters:
         - { name: status, in: query, schema: { $ref: "#/components/schemas/Status" } }
         - { name: email, in: query, schema: { type: string, maxLength: 254 }, description: Customer e-mail address, exact match ignoring case. }
+        - { name: customer, in: query, schema: { type: string, pattern: "^cst_[0-9a-z]{6,12}[0-9a-f]{16}$" }, description: Payments of one saved customer. }
         - { name: currency, in: query, schema: { type: string, pattern: "^[A-Za-z]{3}$" } }
         - { name: minAmount, in: query, schema: { type: string, pattern: "^[0-9]{1,9}$" }, description: Minor units, inclusive. }
         - { name: maxAmount, in: query, schema: { type: string, pattern: "^[0-9]{1,9}$" }, description: Minor units, inclusive. }
@@ -257,7 +272,7 @@ paths:
     post:
       operationId: atc-payments.reconciliation.run
       summary: Compare payments created in a window with Stripe (write)
-      description: Reads each payment (at most 200, oldest first) from Stripe and lists those whose status or refunded amount differ. With `repair`, every differing payment is synced.
+      description: Reads each payment (at most 200, oldest first) from Stripe and lists those whose status or refunded amount differ. With `repair`, every differing payment is synced. With `payouts`, the provider's payouts are mirrored and the balance compared with the ledger in the same call.
       tags: [payments]
       requestBody:
         required: true
@@ -271,6 +286,7 @@ paths:
                 from: { type: string, format: date-time }
                 to: { type: string, format: date-time }
                 repair: { type: boolean, default: false }
+                payouts: { type: boolean, default: false }
       responses:
         "200":
           description: Result.
@@ -285,9 +301,33 @@ paths:
                   nextFrom: { type: [integer, 'null'], description: Epoch milliseconds to pass as from in the next call when truncated. }
                   mismatches: { type: array, items: { type: object, properties: { id: { type: string }, local: { type: object }, provider: { type: object } } } }
                   repaired: { type: integer }
+                  payouts: { oneOf: [{ type: 'null' }, { type: object, required: [synced, balance], properties: { synced: { type: integer, description: Payout rows written. }, balance: { $ref: "#/components/schemas/BalanceReport" } } }], description: "Only with `payouts: true`." }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Disabled" }
+
+  /v1/payments/{id}/capture:
+    parameters: [{ $ref: "#/components/parameters/PaymentParam" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+    post:
+      operationId: atc-payments.payments.capture
+      summary: Capture an authorised payment (write; Idempotency-Key required)
+      description: "For `capture: manual` payments in `requires_capture`. Without `amount` everything authorised is taken; with it, that much, and the rest is released to the card. One capture per payment; the ledger `charge` is what was captured, and refunds are bounded by it (`amountCaptured`)."
+      tags: [payments]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, properties: { amount: { type: integer, minimum: 1, maximum: 99999999, description: Minor units, at most the authorised amount. } } }
+      responses:
+        "200": { $ref: "#/components/responses/Detail" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: "`INVALID_STATE` (not `requires_capture`, including an authorisation that expired), `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "422": { description: "`PROVIDER_REJECTED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "502": { $ref: "#/components/responses/ProviderError" }
         "503": { $ref: "#/components/responses/Disabled" }
 
@@ -404,6 +444,155 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
+  /v1/customers:
+    post:
+      operationId: atc-payments.customers.create
+      summary: Create a saved customer (write; Idempotency-Key required)
+      description: A Stripe Customer to hold payment methods for off-session charges. Save a method with a setup intent, then pass `customerId` + `paymentMethodId` to `POST /v1/payments`.
+      tags: [customers]
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                email: { type: string, maxLength: 254, description: Receipts of the customer's payments go here unless a payment names another address. }
+                name: { type: string, minLength: 1, maxLength: 200 }
+                metadata: { type: object, maxProperties: 20, additionalProperties: { type: string, maxLength: 500 }, description: "Same rules as payment metadata." }
+      responses:
+        "201":
+          description: Created (or replayed).
+          headers:
+            idempotent-replayed: { schema: { type: string, enum: ["true", "false"] } }
+          content:
+            application/json:
+              schema: { type: object, required: [customer], properties: { customer: { $ref: "#/components/schemas/Customer" } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { description: "`PROVIDER_REJECTED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Disabled" }
+    get:
+      operationId: atc-payments.customers.list
+      summary: Saved customers, newest first
+      tags: [customers]
+      parameters:
+        - { name: email, in: query, schema: { type: string, maxLength: 254 }, description: Exact match ignoring case. }
+        - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
+        - { name: cursor, in: query, schema: { type: string }, description: "`nextCursor` of the previous page." }
+      responses:
+        "200":
+          description: One page.
+          content:
+            application/json:
+              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Customer" } }, nextCursor: { type: [string, "null"] } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/customers/{id}:
+    parameters: [{ $ref: "#/components/parameters/CustomerParam" }]
+    get:
+      operationId: atc-payments.customers.get
+      summary: One customer
+      tags: [customers]
+      responses:
+        "200": { description: The customer., content: { application/json: { schema: { type: object, required: [customer], properties: { customer: { $ref: "#/components/schemas/Customer" } } } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/customers/{id}/setup-intents:
+    parameters: [{ $ref: "#/components/parameters/CustomerParam" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+    post:
+      operationId: atc-payments.setupIntents.create
+      summary: Start saving a payment method (write; Idempotency-Key required)
+      description: A Stripe SetupIntent (`usage` off_session). Confirm it in the browser with `clientSecret` (Stripe.js `confirmSetup`); the method then appears under `/payment-methods`. The secret is answered once and never stored.
+      tags: [customers]
+      responses:
+        "201":
+          description: Created (or replayed without the secret).
+          headers:
+            idempotent-replayed: { schema: { type: string, enum: ["true", "false"] } }
+          content:
+            application/json:
+              schema: { type: object, required: [setupIntent], properties: { setupIntent: { type: object, required: [id, status, customerId], properties: { id: { type: string }, status: { type: string }, customerId: { type: string } } }, clientSecret: { type: string, description: Absent on a replay. } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Disabled" }
+
+  /v1/customers/{id}/payment-methods:
+    parameters: [{ $ref: "#/components/parameters/CustomerParam" }]
+    get:
+      operationId: atc-payments.paymentMethods.list
+      summary: Saved payment methods of a customer (read live from Stripe)
+      tags: [customers]
+      responses:
+        "200": { description: The methods (first 100)., content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/PaymentMethod" } } } } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Disabled" }
+
+  /v1/customers/{id}/payment-methods/{pmId}:
+    parameters: [{ $ref: "#/components/parameters/CustomerParam" }, { name: pmId, in: path, required: true, schema: { type: string, pattern: "^pm_[A-Za-z0-9]{6,64}$" } }]
+    delete:
+      operationId: atc-payments.paymentMethods.detach
+      summary: Detach a saved payment method (write)
+      description: The method can no longer be charged; payments already made with it are unaffected. `404 PAYMENT_METHOD_NOT_FOUND` when it is not saved on this customer.
+      tags: [customers]
+      responses:
+        "204": { description: Detached. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Disabled" }
+
+  /v1/payouts:
+    get:
+      operationId: atc-payments.payouts.list
+      summary: Stripe payouts, newest first (mirrored every PAYOUT_SYNC_MINUTES)
+      tags: [payouts]
+      parameters:
+        - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
+        - { name: cursor, in: query, schema: { type: string }, description: "`nextCursor` of the previous page." }
+      responses:
+        "200":
+          description: One page; `syncedAt` is when the mirror was last refreshed (null when never, for example with `PAYOUT_SYNC_MINUTES=0`).
+          content:
+            application/json:
+              schema: { type: object, required: [items, syncedAt, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Payout" } }, syncedAt: { type: [string, "null"], format: date-time }, nextCursor: { type: [string, "null"] } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/balance:
+    get:
+      operationId: atc-payments.balance.get
+      summary: Provider balance versus ledger net, per currency (live)
+      description: "`delta` = provider available + pending − ledger net: Stripe fees, payouts already made and anything not recorded here. One Stripe call per request."
+      tags: [payouts]
+      responses:
+        "200": { description: The comparison., content: { application/json: { schema: { $ref: "#/components/schemas/BalanceReport" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Disabled" }
+
   /v1/disputes:
     get:
       operationId: atc-payments.disputes.list
@@ -501,7 +690,7 @@ paths:
   /v1/stats:
     get:
       operationId: atc-payments.stats.get
-      summary: Payments by status, 24 h volume, balances, outbox
+      summary: Payments by status, 24 h volume, balances, outbox, customers, payouts, alerts
       tags: [stats]
       responses:
         "200":
@@ -521,6 +710,9 @@ paths:
                   outbox: { type: object, properties: { pending: { type: integer }, dead: { type: integer } } }
                   currencies: { type: array, items: { type: string } }
                   disputes: { type: object, additionalProperties: { type: integer }, description: Disputes by Stripe status. }
+                  customers: { type: integer }
+                  payouts: { type: object, properties: { count: { type: integer }, syncedAt: { type: [integer, "null"], description: Epoch milliseconds of the last payout sync. } } }
+                  alerts: { type: object, properties: { disputesDueSoon: { type: integer }, webhookLastReceivedAt: { type: [integer, "null"] }, webhookLastReceivedSeconds: { type: [integer, "null"] } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -533,12 +725,13 @@ components:
   parameters:
     PaymentParam: { name: id, in: path, required: true, schema: { type: string, pattern: "^pay_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
     DisputeParam: { name: id, in: path, required: true, schema: { type: string, pattern: "^(dp|du)_[A-Za-z0-9]{6,64}$" } }
+    CustomerParam: { name: id, in: path, required: true, schema: { type: string, pattern: "^cst_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
     IdempotencyKey: { name: idempotency-key, in: header, required: true, schema: { type: string, pattern: "^[A-Za-z0-9._:-]{8,255}$" } }
   responses:
     BadRequest: { description: "`VALIDATION_FAILED`, `INVALID_ARGUMENT` or `IDEMPOTENCY_KEY_REQUIRED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Unauthorized: { description: Missing or invalid API key., headers: { www-authenticate: { schema: { type: string, const: Bearer } } }, content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Forbidden: { description: "`FORBIDDEN`: role.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-    NotFound: { description: "`PAYMENT_NOT_FOUND` or `DISPUTE_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    NotFound: { description: "`PAYMENT_NOT_FOUND`, `DISPUTE_NOT_FOUND`, `CUSTOMER_NOT_FOUND` or `PAYMENT_METHOD_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Conflict: { description: "`INVALID_STATE`, `AMOUNT_EXCEEDS_REMAINING`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     ProviderError: { description: "`PROVIDER_ERROR`: Stripe unreachable, timed out, 429 or 5xx; retry with the same Idempotency-Key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Disabled: { description: "`PROVIDER_DISABLED`: STRIPE_SECRET_KEY is not set.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
@@ -558,12 +751,12 @@ components:
               description: >-
                 `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_SIGNATURE` (400);
                 `UNAUTHORIZED` (401); `PROVIDER_DECLINED` (402); `FORBIDDEN` (403); `PAYMENT_NOT_FOUND`,
-                `DISPUTE_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `INVALID_STATE`, `AMOUNT_EXCEEDS_REMAINING`,
+                `DISPUTE_NOT_FOUND`, `CUSTOMER_NOT_FOUND`, `PAYMENT_METHOD_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `INVALID_STATE`, `AMOUNT_EXCEEDS_REMAINING`,
                 `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `PROVIDER_REJECTED` (422); `RATE_LIMITED`
                 (429); `PROVIDER_ERROR` (502); `PROVIDER_DISABLED`, `WEBHOOK_DISABLED` (503).
             message: { type: string }
             details: {}
-    Status: { type: string, enum: [pending, processing, succeeded, canceled, partially_refunded, refunded] }
+    Status: { type: string, enum: [pending, processing, requires_capture, succeeded, canceled, partially_refunded, refunded] }
     Payment:
       type: object
       properties:
@@ -572,6 +765,10 @@ components:
         amount: { type: integer }
         currency: { type: string }
         amountRefunded: { type: integer }
+        captureMethod: { type: string, enum: [automatic, manual] }
+        amountCaptured: { type: [integer, "null"], description: What Stripe captured once the payment succeeded; less than `amount` after a partial manual capture. Refunds are bounded by it. }
+        customerId: { type: [string, "null"], description: The saved customer charged off-session. }
+        paymentMethodId: { type: [string, "null"] }
         description: { type: string }
         customerEmail: { type: [string, "null"] }
         metadata: { type: object, additionalProperties: { type: string } }
@@ -598,8 +795,8 @@ components:
       properties:
         seq: { type: integer }
         paymentId: { type: string }
-        kind: { type: string, enum: [charge, refund, dispute, dispute_reversal] }
-        amount: { type: integer, description: Signed minor units. }
+        kind: { type: string, enum: [charge, refund, refund_reversal, dispute, dispute_reversal] }
+        amount: { type: integer, description: "Signed minor units: charge and reversals positive, refund and dispute negative. `refund_reversal` undoes a `refund` whose Stripe refund failed after it was recorded as settled." }
         currency: { type: string }
         ref: { type: string, description: Stripe PaymentIntent, Refund or Dispute id. }
         at: { type: string, format: date-time }
@@ -616,8 +813,61 @@ components:
         evidence: { type: object, additionalProperties: { type: string }, description: Text evidence sent so far. }
         submittedAt: { type: [string, "null"], format: date-time }
         submittedBy: { type: [string, "null"] }
+        dueSoon: { type: boolean, description: Open and evidence due within DISPUTE_WARN_HOURS. }
+        dueWarnedAt: { type: [string, "null"], format: date-time, description: "When the `dispute.evidence_due` event was queued." }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+    Customer:
+      type: object
+      required: [id, email, name, metadata, provider, createdBy, createdAt, updatedAt]
+      properties:
+        id: { type: string, description: "`cst_…`" }
+        email: { type: [string, "null"] }
+        name: { type: [string, "null"] }
+        metadata: { type: object, additionalProperties: { type: string } }
+        provider: { type: object, properties: { name: { type: string, const: stripe }, id: { type: string, description: Stripe Customer id. } } }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    PaymentMethod:
+      type: object
+      required: [id, type]
+      properties:
+        id: { type: string, description: "`pm_…`" }
+        type: { type: string, description: "card, sepa_debit, …" }
+        brand: { type: [string, "null"] }
+        last4: { type: [string, "null"] }
+        expMonth: { type: [integer, "null"] }
+        expYear: { type: [integer, "null"] }
+        createdAt: { type: [string, "null"], format: date-time }
+    Payout:
+      type: object
+      properties:
+        id: { type: string, description: "Stripe payout id (`po_…`)." }
+        amount: { type: integer }
+        currency: { type: string }
+        status: { type: string, description: "pending, in_transit, paid, failed, canceled." }
+        type: { type: [string, "null"] }
+        method: { type: [string, "null"] }
+        description: { type: [string, "null"] }
+        arrivalDate: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time, description: When Stripe created the payout. }
+        syncedAt: { type: string, format: date-time }
+    BalanceReport:
+      type: object
+      required: [checkedAt, items]
+      properties:
+        checkedAt: { type: string, format: date-time }
+        items:
+          type: array
+          items:
+            type: object
+            required: [currency, provider, ledgerNet, delta]
+            properties:
+              currency: { type: string }
+              provider: { type: object, required: [available, pending, total], properties: { available: { type: integer }, pending: { type: integer }, total: { type: integer } } }
+              ledgerNet: { type: integer }
+              delta: { type: integer, description: provider total minus ledger net. }
     Balance: { type: object, properties: { currency: { type: string }, charged: { type: integer }, refunded: { type: integer }, disputed: { type: integer, description: Withdrawn by open or lost disputes, net of reinstated funds. }, net: { type: integer }, entries: { type: integer } } }
     PaymentDetail:
       type: object

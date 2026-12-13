@@ -60,7 +60,8 @@ are unique per provider object.
 
 ## Metrics
 `payments_total{status}`, `payments_ledger_net{currency}`, `payments_outbox_pending{state}`,
-`payments_provider_enabled`, `payments_process_uptime_seconds`.
+`payments_provider_enabled`, `payments_disputes_due_soon`, `payments_webhook_last_received_seconds`,
+`payments_payouts_synced_seconds`, `payments_process_uptime_seconds`.
 
 ## Logging / tracing
 Fastify request logs with request id and trace context; `authorization`, card data and client

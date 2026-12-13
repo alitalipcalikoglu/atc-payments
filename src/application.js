@@ -11,9 +11,12 @@ import { StripeClient } from './net/stripe-client.js';
 import { WebhookPublisher } from './net/webhook-publisher.js';
 import { PaymentStore } from './store/payment-store.js';
 
-/** Composition root: wires configuration, storage, provider and HTTP, runs the outbox and retention, owns the lifecycle. */
+/** Composition root: wires configuration, storage, provider and HTTP, runs the outbox, alerts, payout sync and retention, owns the lifecycle. */
 export class Application {
   static MAINTAIN_MS = 3_600_000;
+  static ALERT_MS = 60_000;
+  /** First payout sync shortly after start, then every PAYOUT_SYNC_MINUTES. */
+  static FIRST_PAYOUT_SYNC_MS = 15_000;
 
   /** @param {Config} config */
   constructor(config) {
@@ -36,6 +39,8 @@ export class Application {
     this.timers = [];
     /** @type {Promise<unknown>} */
     this.publishing = Promise.resolve();
+    /** @type {Promise<unknown>} */
+    this.syncing = Promise.resolve();
     /** @type {(reason: string) => Promise<void>} */
     this.shutdown = async () => {};
   }
@@ -73,6 +78,18 @@ export class Application {
       busy = true;
       this.publishing = this.service.publishDue(this.publisher).catch((err) => app.log.error({ err }, 'outbox delivery failed')).finally(() => { busy = false; });
     };
+    const alerts = () => {
+      try {
+        const r = this.service.alerts();
+        if (r.disputesWarned || r.webhookSilent) app.log.warn(r, 'payments alerts raised');
+      } catch (err) { app.log.error({ err }, 'payments alerts failed'); }
+    };
+    let syncBusy = false;
+    const syncPayouts = () => {
+      if (syncBusy || !this.service.enabled) return;
+      syncBusy = true;
+      this.syncing = this.service.syncPayouts().then((n) => app.log.info({ payouts: n }, 'payouts synced')).catch((err) => app.log.error({ err }, 'payout sync failed')).finally(() => { syncBusy = false; });
+    };
     const { shutdown } = Lifecycle.install({
       // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.
       forceExitMs: config.forceExitMs(PaymentService.RECONCILE_BUDGET_MS),
@@ -81,6 +98,7 @@ export class Application {
         () => { for (const t of this.timers) clearInterval(t); },
         () => this.app?.close(),
         () => this.publishing,
+        () => this.syncing,
         () => this.ops.close(),
         async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; it stays in audit_outbox for the next start'); },
         () => this.audit.close(),
@@ -94,7 +112,8 @@ export class Application {
     await app.listen({ port: config.port, host: config.host });
     app.log.info({ tls: config.tls !== null, provider: this.service.enabled ? 'stripe' : 'disabled', webhooks: config.stripe.webhookSecret !== null, webhookOut: this.publisher !== null }, config.tls ? 'serving HTTPS' : 'serving plain HTTP, terminate TLS at a reverse proxy');
     if (process.send) process.send('ready'); // PM2 wait_ready
-    this.timers.push(setInterval(publish, config.limits.outboxMs), setInterval(maintain, Application.MAINTAIN_MS));
+    this.timers.push(setInterval(publish, config.limits.outboxMs), setInterval(maintain, Application.MAINTAIN_MS), setInterval(alerts, Application.ALERT_MS));
+    if (config.alerts.payoutSyncMinutes > 0) this.timers.push(setInterval(syncPayouts, config.alerts.payoutSyncMinutes * 60_000), setTimeout(syncPayouts, Application.FIRST_PAYOUT_SYNC_MS));
     for (const t of this.timers) t.unref();
   }
 }

@@ -1,8 +1,10 @@
 /** @typedef {import('../types.js').PaymentRow} PaymentRow */
 /** @typedef {import('../types.js').RefundRow} RefundRow */
 /** @typedef {import('../types.js').LedgerRow} LedgerRow */
+/** @typedef {import('../types.js').CustomerRow} CustomerRow */
+/** @typedef {import('../types.js').PayoutRow} PayoutRow */
 
-/** SQLite statements for payments, refunds, the ledger, idempotency keys, provider events and the outbox. */
+/** SQLite statements for payments, customers, refunds, the ledger, disputes, payouts, idempotency keys, provider events, the outbox and operational state. */
 export class PaymentStore {
   /** Stripe dispute statuses that still need or await a response. */
   static OPEN_DISPUTE = ['warning_needs_response', 'needs_response', 'warning_under_review', 'under_review'];
@@ -18,9 +20,15 @@ export class PaymentStore {
       anonymize: raw.prepare("UPDATE payments SET customer_email = NULL, metadata = '{}', description = '', last_error = NULL, updated_at = ? WHERE id = ?"),
       inWindow: raw.prepare('SELECT * FROM payments WHERE created_at >= ? AND created_at < ? ORDER BY created_at, id LIMIT ?'),
       byProvider: raw.prepare('SELECT * FROM payments WHERE provider_id = ?'),
-      insertPayment: raw.prepare(`INSERT INTO payments (id, provider_id, status, provider_status, amount, currency, description, customer_email, metadata, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+      insertPayment: raw.prepare(`INSERT INTO payments (id, provider_id, status, provider_status, amount, currency, description, customer_email, metadata, capture_method, customer_id, payment_method_id, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       setStatus: raw.prepare('UPDATE payments SET status = ?, provider_status = ?, last_error = ?, updated_at = ? WHERE id = ?'),
+      setCaptured: raw.prepare('UPDATE payments SET amount_captured = ?, updated_at = ? WHERE id = ?'),
+      createdSince: raw.prepare('SELECT COUNT(*) AS n FROM payments WHERE created_at >= ?'),
+      customer: raw.prepare('SELECT * FROM customers WHERE id = ?'),
+      customerByProvider: raw.prepare('SELECT * FROM customers WHERE provider_id = ?'),
+      insertCustomer: raw.prepare('INSERT INTO customers (id, provider_id, email, name, metadata, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+      customerCount: raw.prepare('SELECT COUNT(*) AS n FROM customers'),
       setRefunded: raw.prepare('UPDATE payments SET status = ?, amount_refunded = ?, updated_at = ? WHERE id = ?'),
       refund: raw.prepare('SELECT * FROM refunds WHERE id = ?'),
       refundByProvider: raw.prepare('SELECT * FROM refunds WHERE provider_id = ?'),
@@ -31,7 +39,8 @@ export class PaymentStore {
       ledgerInsert: raw.prepare('INSERT OR IGNORE INTO ledger (payment_id, kind, amount, currency, ref, at) VALUES (?, ?, ?, ?, ?, ?)'),
       ledgerOf: raw.prepare('SELECT * FROM ledger WHERE payment_id = ? ORDER BY seq'),
       ledgerPage: raw.prepare('SELECT * FROM ledger WHERE seq < ? ORDER BY seq DESC LIMIT ?'),
-      balance: raw.prepare('SELECT currency, SUM(CASE WHEN kind = \'charge\' THEN amount ELSE 0 END) AS charged, -SUM(CASE WHEN kind = \'refund\' THEN amount ELSE 0 END) AS refunded, -SUM(CASE WHEN kind IN (\'dispute\', \'dispute_reversal\') THEN amount ELSE 0 END) AS disputed, SUM(amount) AS net, COUNT(*) AS entries FROM ledger GROUP BY currency ORDER BY currency'),
+      // Refunded = settled refunds minus the ones reversed; disputed = funds withdrawn minus reinstated. Net is every entry.
+      balance: raw.prepare('SELECT currency, SUM(CASE WHEN kind = \'charge\' THEN amount ELSE 0 END) AS charged, -SUM(CASE WHEN kind IN (\'refund\', \'refund_reversal\') THEN amount ELSE 0 END) AS refunded, -SUM(CASE WHEN kind IN (\'dispute\', \'dispute_reversal\') THEN amount ELSE 0 END) AS disputed, SUM(amount) AS net, COUNT(*) AS entries FROM ledger GROUP BY currency ORDER BY currency'),
       succeededRefunded: raw.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE payment_id = ? AND status = \'succeeded\''),
       idem: raw.prepare('SELECT * FROM idempotency WHERE key_id = ? AND idem_key = ?'),
       idemStart: raw.prepare("INSERT INTO idempotency (key_id, idem_key, scope, request_hash, state, created_at) VALUES (?, ?, ?, ?, 'in_progress', ?)"),
@@ -43,6 +52,7 @@ export class PaymentStore {
       eventInsert: raw.prepare('INSERT INTO provider_events (id, type, payment_id, outcome, detail, received_at) VALUES (?, ?, ?, ?, ?, ?)'),
       eventsPage: raw.prepare('SELECT * FROM provider_events WHERE (received_at, id) < (?, ?) ORDER BY received_at DESC, id DESC LIMIT ?'),
       eventsPrune: raw.prepare('DELETE FROM provider_events WHERE received_at < ?'),
+      lastEventAt: raw.prepare('SELECT MAX(received_at) AS t FROM provider_events'),
       dispute: raw.prepare('SELECT * FROM disputes WHERE id = ?'),
       disputesOf: raw.prepare('SELECT * FROM disputes WHERE payment_id = ? ORDER BY created_at, id'),
       upsertDispute: raw.prepare(`INSERT INTO disputes (id, payment_id, amount, currency, reason, status, evidence_due_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -50,6 +60,16 @@ export class PaymentStore {
       disputeEvidence: raw.prepare('UPDATE disputes SET evidence = ?, status = ?, submitted_at = ?, submitted_by = ?, updated_at = ? WHERE id = ?'),
       disputeStatus: raw.prepare('UPDATE disputes SET status = ?, updated_at = ? WHERE id = ?'),
       disputeCounts: raw.prepare('SELECT status, COUNT(*) AS n FROM disputes GROUP BY status'),
+      disputesDue: raw.prepare(`SELECT * FROM disputes WHERE status IN (${PaymentStore.RESPONDABLE_DISPUTE.map((s) => `'${s}'`).join(', ')}) AND evidence_due_by IS NOT NULL AND evidence_due_by <= ? AND due_warned_at IS NULL ORDER BY evidence_due_by`),
+      disputesDueCount: raw.prepare(`SELECT COUNT(*) AS n FROM disputes WHERE status IN (${PaymentStore.RESPONDABLE_DISPUTE.map((s) => `'${s}'`).join(', ')}) AND evidence_due_by IS NOT NULL AND evidence_due_by <= ?`),
+      disputeWarned: raw.prepare('UPDATE disputes SET due_warned_at = ? WHERE id = ?'),
+      payout: raw.prepare('SELECT * FROM payouts WHERE id = ?'),
+      upsertPayout: raw.prepare(`INSERT INTO payouts (id, amount, currency, status, type, method, description, arrival_date, provider_created, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET amount = excluded.amount, status = excluded.status, type = excluded.type, method = excluded.method, description = excluded.description, arrival_date = excluded.arrival_date, synced_at = excluded.synced_at`),
+      payoutsPage: raw.prepare('SELECT * FROM payouts WHERE (provider_created < ? OR (provider_created = ? AND id < ?)) ORDER BY provider_created DESC, id DESC LIMIT ?'),
+      payoutCount: raw.prepare('SELECT COUNT(*) AS n FROM payouts'),
+      metaGet: raw.prepare('SELECT value FROM meta WHERE key = ?'),
+      metaSet: raw.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
       outboxInsert: raw.prepare('INSERT INTO outbox (type, data, created_at, next_at) VALUES (?, ?, ?, ?)'),
       outboxDue: raw.prepare('SELECT * FROM outbox WHERE sent_at IS NULL AND next_at <= ? AND attempts < ? ORDER BY seq LIMIT ?'),
       outboxSent: raw.prepare('UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE seq = ?'),
@@ -91,7 +111,31 @@ export class PaymentStore {
   /** @param {string} providerId @returns {PaymentRow|undefined} */
   byProvider(providerId) { return /** @type {any} */ (this.stmt.byProvider.get(providerId)); }
   /** @param {PaymentRow} p */
-  insertPayment(p) { this.stmt.insertPayment.run(p.id, p.provider_id, p.status, p.provider_status, p.amount, p.currency, p.description, p.customer_email, p.metadata, p.created_by, p.created_at, p.updated_at); }
+  insertPayment(p) { this.stmt.insertPayment.run(p.id, p.provider_id, p.status, p.provider_status, p.amount, p.currency, p.description, p.customer_email, p.metadata, p.capture_method, p.customer_id, p.payment_method_id, p.created_by, p.created_at, p.updated_at); }
+  /** @param {string} id @param {number} amount @param {number} now */
+  setCaptured(id, amount, now) { this.stmt.setCaptured.run(amount, now, id); }
+  /** Payments created at or after `since`. @param {number} since */
+  createdSince(since) { return Number(this.stmt.createdSince.get(since)?.n ?? 0); }
+
+  /** @param {string} id @returns {CustomerRow|undefined} */
+  customer(id) { return /** @type {any} */ (this.stmt.customer.get(id)); }
+  /** @param {string} providerId @returns {CustomerRow|undefined} */
+  customerByProvider(providerId) { return /** @type {any} */ (this.stmt.customerByProvider.get(providerId)); }
+  /** @param {CustomerRow} c */
+  insertCustomer(c) { this.stmt.insertCustomer.run(c.id, c.provider_id, c.email, c.name, c.metadata, c.created_by, c.created_at, c.updated_at); }
+  customerCount() { return Number(this.stmt.customerCount.get()?.n ?? 0); }
+  /**
+   * Newest first, keyset paged on (created_at, id).
+   * @param {{ email?: string, before?: { at: number, id: string }, limit: number }} q
+   * @returns {CustomerRow[]}
+   */
+  customers(q) {
+    /** @type {string[]} */ const where = [];
+    /** @type {(string|number)[]} */ const args = [];
+    if (q.email) { where.push('email = ? COLLATE NOCASE'); args.push(q.email); }
+    if (q.before) { where.push('(created_at < ? OR (created_at = ? AND id < ?))'); args.push(q.before.at, q.before.at, q.before.id); }
+    return /** @type {any} */ (this.raw.prepare(`SELECT * FROM customers ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`).all(...args, q.limit));
+  }
   /** @param {string} id @param {string} status @param {string|null} providerStatus @param {string|null} error @param {number} now */
   setStatus(id, status, providerStatus, error, now) { this.stmt.setStatus.run(status, providerStatus, error, now, id); }
   /** @param {string} id @param {string} status @param {number} refunded @param {number} now */
@@ -109,6 +153,25 @@ export class PaymentStore {
   disputeStatus(id, status, now) { this.stmt.disputeStatus.run(status, now, id); }
   /** @returns {Record<string, number>} */
   disputeCounts() { return Object.fromEntries(this.stmt.disputeCounts.all().map((r) => [String(r.status), Number(r.n)])); }
+  /** Open disputes whose evidence is due by `until` and that have not been warned about. @param {number} until @returns {import('../types.js').DisputeRow[]} */
+  disputesDue(until) { return /** @type {any} */ (this.stmt.disputesDue.all(until)); }
+  /** @param {number} until */
+  disputesDueCount(until) { return Number(this.stmt.disputesDueCount.get(until)?.n ?? 0); }
+  /** @param {string} id @param {number} now */
+  disputeWarned(id, now) { this.stmt.disputeWarned.run(now, id); }
+
+  /** @param {string} id @returns {PayoutRow|undefined} */
+  payout(id) { return /** @type {any} */ (this.stmt.payout.get(id)); }
+  /** @param {PayoutRow} p */
+  upsertPayout(p) { this.stmt.upsertPayout.run(p.id, p.amount, p.currency, p.status, p.type, p.method, p.description, p.arrival_date, p.provider_created, p.synced_at); }
+  /** Newest first by the provider's creation time. @param {number} limit @param {{ at: number, id: string }} [before] @returns {PayoutRow[]} */
+  payouts(limit, before = { at: Number.MAX_SAFE_INTEGER, id: '' }) { return /** @type {any} */ (this.stmt.payoutsPage.all(before.at, before.at, before.id, limit)); }
+  payoutCount() { return Number(this.stmt.payoutCount.get()?.n ?? 0); }
+
+  /** @param {string} key @returns {string|null} */
+  meta(key) { const r = this.stmt.metaGet.get(key); return r ? String(r.value) : null; }
+  /** @param {string} key @param {string} value */
+  setMeta(key, value) { this.stmt.metaSet.run(key, value); }
   /**
    * @param {{ status?: string, open?: boolean, paymentId?: string, before?: { at: number, id: string }, limit: number }} q
    * @returns {import('../types.js').DisputeRow[]}
@@ -169,6 +232,8 @@ export class PaymentStore {
   events(limit, before = [Number.MAX_SAFE_INTEGER, '']) { return this.stmt.eventsPage.all(before[0], before[1], limit); }
   /** @param {number} cutoff */
   eventsPrune(cutoff) { return Number(this.stmt.eventsPrune.run(cutoff).changes); }
+  /** When the last provider webhook was recorded, or null when none ever was (retention can also empty this). */
+  lastEventAt() { const t = this.stmt.lastEventAt.get()?.t; return t === null || t === undefined ? null : Number(t); }
 
   /** @param {string} type @param {unknown} data @param {number} now */
   outbox(type, data, now) { this.stmt.outboxInsert.run(type, JSON.stringify(data), now, now); }
@@ -199,13 +264,14 @@ export class PaymentStore {
 
   /**
    * Newest first, keyset paged on (created_at, id).
-   * @param {{ status?: string, before?: { at: number, id: string }, limit: number, email?: string, currency?: string, minAmount?: number, maxAmount?: number, from?: number, to?: number, metaKey?: string, metaValue?: string }} q
+   * @param {{ status?: string, before?: { at: number, id: string }, limit: number, email?: string, customerId?: string, currency?: string, minAmount?: number, maxAmount?: number, from?: number, to?: number, metaKey?: string, metaValue?: string }} q
    * @returns {PaymentRow[]}
    */
   payments(q) {
     /** @type {string[]} */ const where = [];
     /** @type {(string|number)[]} */ const args = [];
     if (q.status) { where.push('status = ?'); args.push(q.status); }
+    if (q.customerId) { where.push('customer_id = ?'); args.push(q.customerId); }
     if (q.email) { where.push('customer_email = ? COLLATE NOCASE'); args.push(q.email); }
     if (q.currency) { where.push('currency = ?'); args.push(q.currency.toLowerCase()); }
     if (q.minAmount !== undefined) { where.push('amount >= ?'); args.push(q.minAmount); }

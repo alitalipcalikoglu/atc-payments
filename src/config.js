@@ -30,6 +30,7 @@ export class Config {
     this.webhookOut = v.webhookOut;
     this.auditDrainMs = v.auditDrainMs;
     this.limits = Object.freeze({ ...v.limits, currencies: Object.freeze([...v.limits.currencies]) });
+    this.alerts = Object.freeze({ ...v.alerts });
     Object.freeze(this);
   }
 
@@ -37,7 +38,9 @@ export class Config {
    * Force-exit budget of a graceful shutdown. The longest request is a reconciliation: it stops
    * starting payments after `reconcileBudgetMs` but the pair of Stripe calls already running may take
    * `2 * STRIPE_TIMEOUT_MS` more; an outbox delivery in flight adds `WEBHOOK_OUT_TIMEOUT_MS`; then the
-   * audit drain budget and a margin for the close calls. PM2's `kill_timeout` must exceed it.
+   * audit drain budget and a margin for the close calls. PM2's `kill_timeout` must exceed it. The
+   * payout sync (one Stripe call, at most `STRIPE_TIMEOUT_MS`) and the alerts pass (local only) run
+   * inside that window, so they add nothing to it.
    * @param {number} reconcileBudgetMs
    */
   forceExitMs(reconcileBudgetMs) {
@@ -76,6 +79,11 @@ export class Config {
         eventRetentionDays: r.integer('EVENT_RETENTION_DAYS', 30, { min: 1, max: 3_650 }),
         outboxMs: r.integer('OUTBOX_MS', 2_000, { min: 100 }),
         outboxMaxAttempts: r.integer('OUTBOX_MAX_ATTEMPTS', 20, { min: 1, max: 1_000 }),
+      },
+      alerts: {
+        disputeWarnHours: r.integer('DISPUTE_WARN_HOURS', 72, { min: 1, max: 720 }),
+        webhookSilenceMinutes: r.integer('WEBHOOK_SILENCE_MINUTES', 60, { min: 1, max: 10_080 }),
+        payoutSyncMinutes: r.integer('PAYOUT_SYNC_MINUTES', 60, { min: 0, max: 1_440 }),
       },
     });
   }

@@ -37,9 +37,10 @@
  * @property {{ url: string, apiKey: string, timeoutMs: number }|null} webhookOut
  * @property {number} auditDrainMs  Budget for delivering the audit backlog at shutdown (`AUDIT_DRAIN_MS`).
  * @property {{ currencies: string[], minAmount: number, maxAmount: number, idempotencyHours: number, eventRetentionDays: number, outboxMs: number, outboxMaxAttempts: number }} limits
+ * @property {{ disputeWarnHours: number, webhookSilenceMinutes: number, payoutSyncMinutes: number }} alerts  `DISPUTE_WARN_HOURS`, `WEBHOOK_SILENCE_MINUTES`, `PAYOUT_SYNC_MINUTES` (0 = no payout sync).
  */
 
-/** @typedef {'pending'|'processing'|'succeeded'|'canceled'|'partially_refunded'|'refunded'} PaymentStatus */
+/** @typedef {'pending'|'processing'|'requires_capture'|'succeeded'|'canceled'|'partially_refunded'|'refunded'} PaymentStatus */
 /** @typedef {'pending'|'succeeded'|'failed'|'canceled'} RefundStatus */
 
 /**
@@ -55,9 +56,39 @@
  * @property {string|null} customer_email
  * @property {string} metadata         JSON object.
  * @property {string|null} last_error
+ * @property {'automatic'|'manual'} capture_method
+ * @property {number|null} amount_captured  What Stripe captured (set when the payment succeeds); less than `amount` after a partial manual capture.
+ * @property {string|null} customer_id      Saved customer the payment was charged to (off-session).
+ * @property {string|null} payment_method_id Stripe PaymentMethod used off-session.
  * @property {string} created_by
  * @property {number} created_at
  * @property {number} updated_at
+ */
+
+/**
+ * @typedef {object} CustomerRow
+ * @property {string} id
+ * @property {string} provider_id      Stripe Customer id (cus_…).
+ * @property {string|null} email
+ * @property {string|null} name
+ * @property {string} metadata         JSON object.
+ * @property {string} created_by
+ * @property {number} created_at
+ * @property {number} updated_at
+ */
+
+/**
+ * @typedef {object} PayoutRow
+ * @property {string} id               Stripe payout id (po_…).
+ * @property {number} amount
+ * @property {string} currency
+ * @property {string} status           Stripe status (pending, in_transit, paid, failed, canceled).
+ * @property {string|null} type
+ * @property {string|null} method
+ * @property {string|null} description
+ * @property {number|null} arrival_date
+ * @property {number} provider_created
+ * @property {number} synced_at
  */
 
 /**
@@ -72,6 +103,7 @@
  * @property {string} evidence         JSON of the text evidence last sent.
  * @property {number|null} submitted_at
  * @property {string|null} submitted_by
+ * @property {number|null} due_warned_at  When the `dispute.evidence_due` warning was queued (once per dispute).
  * @property {number} created_at
  * @property {number} updated_at
  */
@@ -94,8 +126,8 @@
  * @typedef {object} LedgerRow
  * @property {number} seq
  * @property {string} payment_id
- * @property {'charge'|'refund'|'dispute'|'dispute_reversal'} kind
- * @property {number} amount           Signed minor units: charges positive, refunds negative.
+ * @property {'charge'|'refund'|'refund_reversal'|'dispute'|'dispute_reversal'} kind
+ * @property {number} amount           Signed minor units: charges and reversals positive, refunds and withdrawn dispute funds negative.
  * @property {string} currency
  * @property {string} ref              Provider object id (PaymentIntent or Refund).
  * @property {number} at

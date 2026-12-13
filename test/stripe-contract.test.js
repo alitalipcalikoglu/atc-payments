@@ -44,7 +44,7 @@ test('sync against real-shaped payloads: latest_charge is an id, refunds come fr
   const { c } = client((url) => (url.pathname === '/v1/refunds' ? json(200, refundList([refund({ id: 're_dash', amount: 700, metadata: {} })])) : json(200, pi)));
   const service = new PaymentService({ config, store, stripe: c });
   const now = Date.now();
-  store.insertPayment({ id: 'pay_x', provider_id: pi.id, status: 'processing', provider_status: 'processing', amount: 2500, currency: 'eur', amount_refunded: 0, description: '', customer_email: null, metadata: '{}', last_error: null, created_by: 'shop', created_at: now, updated_at: now });
+  store.insertPayment({ id: 'pay_x', provider_id: pi.id, status: 'processing', provider_status: 'processing', amount: 2500, currency: 'eur', amount_refunded: 0, description: '', customer_email: null, metadata: '{}', last_error: null, capture_method: 'automatic', amount_captured: null, customer_id: null, payment_method_id: null, created_by: 'shop', created_at: now, updated_at: now });
   const r = await service.sync('pay_x');
   assert.deepEqual([r.changed, r.payment.status, r.payment.amount_refunded], [true, 'partially_refunded', 700]);
   assert.deepEqual(store.ledgerOf('pay_x').map((l) => [l.kind, l.amount]), [['charge', 2500], ['refund', -700]]);
@@ -59,7 +59,7 @@ test('webhook with real-shaped events: signature over the raw body, refund.creat
   const service = new PaymentService({ config, store, stripe: null });
   const pi = paymentIntent({ status: 'processing' });
   const now = Date.now();
-  store.insertPayment({ id: 'pay_y', provider_id: pi.id, status: 'processing', provider_status: 'processing', amount: 2500, currency: 'eur', amount_refunded: 0, description: '', customer_email: null, metadata: '{}', last_error: null, created_by: 'shop', created_at: now, updated_at: now });
+  store.insertPayment({ id: 'pay_y', provider_id: pi.id, status: 'processing', provider_status: 'processing', amount: 2500, currency: 'eur', amount_refunded: 0, description: '', customer_email: null, metadata: '{}', last_error: null, capture_method: 'automatic', amount_captured: null, customer_id: null, payment_method_id: null, created_by: 'shop', created_at: now, updated_at: now });
   const deliver = (/** @type {string} */ type, /** @type {unknown} */ object) => {
     const raw = JSON.stringify(event(type, object));
     return service.webhook(raw, StripeSignature.header(raw, secret, Math.floor(Date.now() / 1000)));

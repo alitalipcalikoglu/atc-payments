@@ -1,6 +1,9 @@
 /** JSON Schemas for the HTTP surface. */
 export class Schemas {
   static paymentId = { type: 'string', pattern: '^pay_[0-9a-z]{6,12}[0-9a-f]{16}$' };
+  static customerId = { type: 'string', pattern: '^cst_[0-9a-z]{6,12}[0-9a-f]{16}$' };
+  static paymentMethodId = { type: 'string', pattern: '^pm_[A-Za-z0-9]{6,64}$' };
+  static STATUSES = ['pending', 'processing', 'requires_capture', 'succeeded', 'canceled', 'partially_refunded', 'refunded'];
 
   static create = {
     type: 'object', additionalProperties: false, required: ['amount', 'currency'],
@@ -10,8 +13,31 @@ export class Schemas {
       description: { type: 'string', maxLength: 500 },
       customerEmail: { type: 'string', maxLength: 254, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' },
       metadata: { type: 'object', maxProperties: 20, additionalProperties: { type: 'string', maxLength: 500 } },
+      customerId: Schemas.customerId,
+      paymentMethodId: Schemas.paymentMethodId,
+      capture: { type: 'string', enum: ['automatic', 'manual'] },
     },
   };
+  static capture = { type: 'object', additionalProperties: false, properties: { amount: { type: 'integer', minimum: 1, maximum: 99_999_999 } } };
+  static customer = {
+    type: 'object', additionalProperties: false,
+    properties: {
+      email: { type: 'string', maxLength: 254, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' },
+      name: { type: 'string', minLength: 1, maxLength: 200 },
+      metadata: { type: 'object', maxProperties: 20, additionalProperties: { type: 'string', maxLength: 500 } },
+    },
+  };
+  static customerParams = { type: 'object', properties: { id: Schemas.customerId }, required: ['id'] };
+  static paymentMethodParams = { type: 'object', properties: { id: Schemas.customerId, pmId: Schemas.paymentMethodId }, required: ['id', 'pmId'] };
+  static customersQuery = {
+    type: 'object', additionalProperties: false,
+    properties: {
+      email: { type: 'string', maxLength: 254 },
+      limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
+      cursor: { type: 'string', pattern: '^[0-9]{1,15}~cst_[0-9a-z]{6,12}[0-9a-f]{16}$' },
+    },
+  };
+  static payoutsQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}~po_[A-Za-z0-9]{6,64}$' } } };
   static refund = {
     type: 'object', additionalProperties: false,
     properties: { amount: { type: 'integer', minimum: 1, maximum: 99_999_999 }, reason: { type: 'string', enum: ['duplicate', 'fraudulent', 'requested_by_customer'] } },
@@ -40,8 +66,9 @@ export class Schemas {
   static listQuery = {
     type: 'object', additionalProperties: false,
     properties: {
-      status: { type: 'string', enum: ['pending', 'processing', 'succeeded', 'canceled', 'partially_refunded', 'refunded'] },
+      status: { type: 'string', enum: Schemas.STATUSES },
       email: { type: 'string', maxLength: 254 },
+      customer: Schemas.customerId,
       currency: { type: 'string', pattern: '^[A-Za-z]{3}$' },
       minAmount: { type: 'string', pattern: '^[0-9]{1,9}$' },
       maxAmount: { type: 'string', pattern: '^[0-9]{1,9}$' },
@@ -53,7 +80,7 @@ export class Schemas {
       cursor: { type: 'string', pattern: '^[0-9]{1,15}~pay_[0-9a-z]{6,12}[0-9a-f]{16}$' },
     },
   };
-  static reconcile = { type: 'object', additionalProperties: false, required: ['from', 'to'], properties: { from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, repair: { type: 'boolean' } } };
+  static reconcile = { type: 'object', additionalProperties: false, required: ['from', 'to'], properties: { from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, repair: { type: 'boolean' }, payouts: { type: 'boolean' } } };
   static ledgerQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}$' } } };
   static eventsQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}~[^\\u0000-\\u001f]{1,255}$' } } };
 }

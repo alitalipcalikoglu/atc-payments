@@ -140,5 +140,59 @@ export class Database extends CoreDatabase {
     CREATE TRIGGER ledger_no_update BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
     CREATE TRIGGER ledger_no_delete BEFORE DELETE ON ledger BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
     `,
+    `
+    -- payments.status gains 'requires_capture' (manual capture) and ledger.kind gains 'refund_reversal'
+    -- (a refund that failed after it was recorded as settled). SQLite cannot widen a CHECK in place, and
+    -- both tables are parents of foreign keys, so the DROP + RENAME rebuild used for ledger_v2 would trip
+    -- the implicit foreign-key delete inside the migration transaction. A CHECK lives in the schema text
+    -- alone (nothing on disk changes), so the text is edited the way the SQLite ALTER TABLE documentation
+    -- describes for such changes and the schema is reloaded; the ADD COLUMN statements that follow bump
+    -- the schema cookie for every other connection. test/db.test.js proves both constraints afterwards.
+    PRAGMA writable_schema = ON;
+    UPDATE sqlite_schema SET sql = replace(sql, 'CHECK (status IN (''pending'', ''processing'', ''succeeded'', ''canceled'', ''partially_refunded'', ''refunded''))', 'CHECK (status IN (''pending'', ''processing'', ''requires_capture'', ''succeeded'', ''canceled'', ''partially_refunded'', ''refunded''))') WHERE type = 'table' AND name = 'payments';
+    UPDATE sqlite_schema SET sql = replace(sql, 'CHECK (kind IN (''charge'', ''refund'', ''dispute'', ''dispute_reversal''))', 'CHECK (kind IN (''charge'', ''refund'', ''refund_reversal'', ''dispute'', ''dispute_reversal''))') WHERE type = 'table' AND name = 'ledger';
+    PRAGMA writable_schema = RESET;
+
+    -- Saved customers: a Stripe Customer per row; payment methods live at Stripe and are read live.
+    CREATE TABLE customers (
+      id          TEXT PRIMARY KEY,
+      provider_id TEXT NOT NULL UNIQUE,
+      email       TEXT,
+      name        TEXT,
+      metadata    TEXT NOT NULL DEFAULT '{}',
+      created_by  TEXT NOT NULL,
+      created_at  INTEGER NOT NULL,
+      updated_at  INTEGER NOT NULL
+    );
+    CREATE INDEX customers_created ON customers (created_at DESC, id DESC);
+    CREATE INDEX customers_email ON customers (email COLLATE NOCASE);
+
+    ALTER TABLE payments ADD COLUMN capture_method TEXT NOT NULL DEFAULT 'automatic' CHECK (capture_method IN ('automatic', 'manual'));
+    ALTER TABLE payments ADD COLUMN amount_captured INTEGER;
+    ALTER TABLE payments ADD COLUMN customer_id TEXT REFERENCES customers(id);
+    ALTER TABLE payments ADD COLUMN payment_method_id TEXT;
+    CREATE INDEX payments_customer ON payments (customer_id, created_at DESC) WHERE customer_id IS NOT NULL;
+
+    -- The evidence-deadline warning is sent once per dispute.
+    ALTER TABLE disputes ADD COLUMN due_warned_at INTEGER;
+
+    -- Stripe payouts mirrored by the worker (PAYOUT_SYNC_MINUTES); the balance itself is read live.
+    CREATE TABLE payouts (
+      id               TEXT PRIMARY KEY,
+      amount           INTEGER NOT NULL,
+      currency         TEXT NOT NULL,
+      status           TEXT NOT NULL,
+      type             TEXT,
+      method           TEXT,
+      description      TEXT,
+      arrival_date     INTEGER,
+      provider_created INTEGER NOT NULL,
+      synced_at        INTEGER NOT NULL
+    );
+    CREATE INDEX payouts_created ON payouts (provider_created DESC, id DESC);
+
+    -- Small operational state: when payouts were last synced, when the webhook-silence alert last fired.
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    `,
   ];
 }
