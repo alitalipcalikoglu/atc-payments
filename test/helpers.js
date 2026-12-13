@@ -12,7 +12,7 @@ export const READ_KEY = 'r'.repeat(40);
 
 /** @param {Record<string, string>} [overrides] */
 export function testEnv(overrides = {}) {
-  return { PORT: '0', LOG_LEVEL: 'silent', DB_PATH: ':memory:', PAYMENTS_API_KEYS: `shop:${WRITE_KEY}:write,dash:${READ_KEY}:read`, ...overrides };
+  return { PORT: '0', ALLOW_EPHEMERAL_PORT: 'true', ALLOW_INSECURE_URLS: 'true', LOG_LEVEL: 'silent', DB_PATH: ':memory:', PAYMENTS_API_KEYS: `shop:${WRITE_KEY}:write,dash:${READ_KEY}:read`, ...overrides };
 }
 
 /** A clock tests move by hand. */

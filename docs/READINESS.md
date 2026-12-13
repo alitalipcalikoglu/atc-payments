@@ -14,11 +14,11 @@ stays ready). `atc-webhook-out` (optional, events through a transactional outbox
 SQLite at `DB_PATH` (`./data/payments.db`; Docker `/data/payments.db`), WAL. Tables: `payments`,
 `refunds`, `ledger` (append-only: update and delete triggers abort; `UNIQUE(kind, ref)`; kinds `charge`, `refund`, `dispute`, `dispute_reversal`),
 `audit_outbox` (events for the audit service, written before delivery; sent rows purged after `EVENT_RETENTION_DAYS`), `idempotency` (kept `IDEMPOTENCY_TTL_HOURS`), `provider_events` (each webhook event id once; kept
-`EVENT_RETENTION_DAYS`), `outbox`. Migrations by `user_version`, snapshot before upgrading.
+`EVENT_RETENTION_DAYS`), `outbox`. 3 migrations by `user_version` (v1 base schema: payments, refunds, ledger, idempotency, provider events, outbox, audit outbox; v2 disputes; v3 the ledger rebuild for dispute kinds), snapshot before upgrading.
 
 ## Health / readiness
-`/health` no I/O. `/ready` database ping cached 10 s; the body names provider, webhook and
-event-forwarding state.
+`/health` no I/O. `/ready` database ping cached 10 s; the 200 body names provider, webhook and
+event-forwarding state; a 503 carries only the generic `a dependency is not ready` (the cause is logged).
 
 ## Graceful shutdown
 `SIGTERM`: timers stop, HTTP drains (a Stripe call ends within `STRIPE_TIMEOUT_MS`), the outbox

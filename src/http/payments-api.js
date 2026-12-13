@@ -100,8 +100,9 @@ export class PaymentsApi {
       errorResponseBuilder: (_request, context) => Object.assign(new Error(`rate limit exceeded, retry in ${context.after}`), { statusCode: 429, code: 'RATE_LIMITED' }),
     });
     const s = this.service;
-    const read = { preHandler: ApiKeyAuth.require('read') };
-    const write = { preHandler: ApiKeyAuth.require('write') };
+    // preValidation: a key without the role gets 403 before the body is validated.
+    const read = { preValidation: ApiKeyAuth.require('read') };
+    const write = { preValidation: ApiKeyAuth.require('write') };
     const pid = (/** @type {FastifyRequest} */ r) => /** @type {{ id: string }} */ (r.params).id;
     const idem = (/** @type {FastifyRequest} */ r) => /** @type {string|undefined} */ (r.headers['idempotency-key']);
     const target = (/** @type {FastifyRequest} */ r) => ({ type: 'payment', id: pid(r) });
@@ -224,7 +225,7 @@ export class PaymentsApi {
   /** @param {FastifyInstance} ops */
   #registerMetrics(ops) {
     ops.addHook('onRequest', this.auth.hook);
-    ops.get('/metrics', { logLevel: 'warn', preHandler: ApiKeyAuth.require('read') }, async (_request, reply) => {
+    ops.get('/metrics', { logLevel: 'warn', preValidation: ApiKeyAuth.require('read') }, async (_request, reply) => {
       const st = this.service.stats();
       const label = (/** @type {string} */ v) => v.replace(/[\\"\n]/g, '\\$&');
       reply.type('text/plain; version=0.0.4; charset=utf-8');

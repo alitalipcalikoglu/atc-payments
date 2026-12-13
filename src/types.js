@@ -2,7 +2,7 @@
  * Shared JSDoc typedefs for the payments service. No runtime exports.
  */
 
-/** @typedef {'read'|'write'} KeyRole */
+/** @typedef {'read'|'write'|'readwrite'|'admin'} KeyRole */
 
 /**
  * @typedef {object} ApiKey

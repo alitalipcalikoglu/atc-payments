@@ -3,9 +3,13 @@ import { PaymentError } from '../domain/errors.js';
 
 /** @typedef {import('../types.js').ApiKey} ApiKey */
 
-/** Bearer API keys with two roles: `read` sees payments, refunds, the ledger and provider events; `write` also creates, cancels, syncs and refunds. */
+/**
+ * Bearer API keys with the platform roles: `read` sees payments, refunds, the ledger and provider events;
+ * `write`, `readwrite` and `admin` also create, cancel, sync and refund. `write` keys read too, since every
+ * write flow needs to look its payment up (core `GRANTS` extended for that).
+ */
 export class ApiKeyAuth {
-  static GRANTS = Object.freeze({ read: ['read', 'write'], write: ['write'] });
+  static GRANTS = Object.freeze({ ...CoreApiKeyAuth.GRANTS, read: ['read', 'write', 'readwrite', 'admin'] });
 
   /** @param {ApiKey[]} apiKeys */
   constructor(apiKeys) {

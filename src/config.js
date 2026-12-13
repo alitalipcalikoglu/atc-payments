@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
@@ -39,7 +40,7 @@ export class Config {
     for (const c of currencies) if (!Config.CURRENCY_PATTERN.test(c)) throw new ConfigError(`CURRENCIES entry "${c}" is not a three-letter currency code`);
     if (!currencies.length) throw new ConfigError('CURRENCIES must name at least one currency');
     return new Config({
-      port: r.integer('PORT', 3019, { min: 0, max: 65535 }),
+      port: r.port('PORT', 3019),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -74,7 +75,8 @@ export class Config {
     const webhookSecret = r.optional('STRIPE_WEBHOOK_SECRET');
     if (secretKey && !/^(sk|rk)_(test|live)_[A-Za-z0-9]{10,}$/.test(secretKey)) throw new ConfigError('STRIPE_SECRET_KEY must be a Stripe secret or restricted key (sk_… or rk_…)');
     if (webhookSecret && !/^whsec_[A-Za-z0-9+/=]{10,}$/.test(webhookSecret)) throw new ConfigError('STRIPE_WEBHOOK_SECRET must be a Stripe signing secret (whsec_…)');
-    const apiUrl = (r.optional('STRIPE_API_URL') || 'https://api.stripe.com').replace(/\/+$/, '');
+    // https only (http needs ALLOW_INSECURE_URLS=true, the local-install exception), see EnvReader#url.
+    const apiUrl = r.url('STRIPE_API_URL') || 'https://api.stripe.com';
     if (!/^https?:\/\/[^\s/]+$/.test(apiUrl)) throw new ConfigError('STRIPE_API_URL must be an origin like https://api.stripe.com');
     return {
       secretKey: secretKey || null,
@@ -87,17 +89,16 @@ export class Config {
 
   /** @param {EnvReader} r */
   static #parseWebhookOut(r) {
-    const url = r.optional('WEBHOOK_OUT_URL').replace(/\/+$/, '');
+    const url = r.url('WEBHOOK_OUT_URL');
     const apiKey = r.optional('WEBHOOK_OUT_API_KEY');
     if (!url && !apiKey) return null;
     if (!url || !apiKey) throw new ConfigError('WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY must be set together');
-    if (!/^https?:\/\/[^\s]+$/.test(url)) throw new ConfigError('WEBHOOK_OUT_URL must be an absolute http(s) URL');
     return { url, apiKey, timeoutMs: r.integer('WEBHOOK_OUT_TIMEOUT_MS', 10_000, { min: 500 }) };
   }
 
-  /** `id:secret:role`, role `read` or `write`. @param {string} raw @returns {ApiKey[]} */
+  /** `id:secret:role`, the platform scheme `read|write|readwrite|admin`. @param {string} raw @returns {ApiKey[]} */
   static #parseApiKeys(raw) {
-    return parseApiKeys(raw, 'PAYMENTS_API_KEYS', { roles: ['read', 'write'], minSecretLength: Config.MIN_SECRET_LENGTH, roleErrorMessage: () => 'must be read or write' })
+    return parseApiKeys(raw, 'PAYMENTS_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], minSecretLength: Config.MIN_SECRET_LENGTH })
       .map(({ id, secret, role }) => ({ id, secret, role: /** @type {KeyRole} */ (role) }));
   }
 }

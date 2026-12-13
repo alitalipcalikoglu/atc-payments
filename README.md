@@ -46,7 +46,7 @@ Tests and type check: `npm test`, `npm run typecheck`. Tests use a local fake St
 | POST | `/v1/disputes/:id/accept` | write | Concede: Stripe closes the dispute as lost |
 | GET | `/v1/stats` | read | By status, 24 h volume, balances, outbox, disputes by status |
 
-Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_SIGNATURE` (400), `PROVIDER_DECLINED` (402), `FORBIDDEN` (403), `PAYMENT_NOT_FOUND` (404), `INVALID_STATE`, `AMOUNT_EXCEEDS_REMAINING`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409), `PROVIDER_REJECTED` (422), `RATE_LIMITED` (429), `PROVIDER_ERROR` (502), `PROVIDER_DISABLED`, `WEBHOOK_DISABLED` (503). Full contract: [openapi.yaml](openapi.yaml).
+Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `IDEMPOTENCY_KEY_REQUIRED`, `INVALID_SIGNATURE` (400), `UNAUTHORIZED` (401), `PROVIDER_DECLINED` (402), `FORBIDDEN` (403), `PAYMENT_NOT_FOUND`, `DISPUTE_NOT_FOUND`, `NOT_FOUND` (404), `INVALID_STATE`, `AMOUNT_EXCEEDS_REMAINING`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409), `PROVIDER_REJECTED` (422), `RATE_LIMITED` (429), `PROVIDER_ERROR` (502), `PROVIDER_DISABLED`, `WEBHOOK_DISABLED` (503). Full contract: [openapi.yaml](openapi.yaml).
 
 ## Conventions
 
@@ -62,7 +62,7 @@ Taking a payment end to end, idempotency, webhooks and the gateway route, refund
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT`, `HOST` | `3019`, `0.0.0.0` | Listen address |
-| `PAYMENTS_API_KEYS` | required | `id:secret:role`; role `read` or `write` |
+| `PAYMENTS_API_KEYS` | required | `id:secret:role`; role `read`, `write`, `readwrite` or `admin` (`write` keys read too) |
 | `STRIPE_SECRET_KEY` | empty | `sk_…` or `rk_…`; empty = provider disabled |
 | `STRIPE_WEBHOOK_SECRET` | empty | `whsec_…`; empty = webhook endpoint disabled |
 | `STRIPE_API_URL`, `STRIPE_TIMEOUT_MS`, `WEBHOOK_TOLERANCE_SEC` | `https://api.stripe.com`, `20000`, `300` | |

@@ -110,3 +110,18 @@ test('API: a garbage disputes cursor is a 400, not an empty page; a replayed cre
   assert.equal(replay.headers['idempotent-replayed'], 'true');
   assert.equal(records.filter((e) => e.action === 'atc-payments.payment.create').length, 1);
 });
+
+test('contract: a read key posting a broken body gets 403 before 400; readwrite and admin keys write', async () => {
+  const rw = 'q'.repeat(40);
+  const admin = 'z'.repeat(40);
+  const { app } = await buildApp(fake, { PAYMENTS_API_KEYS: `shop:${WRITE_KEY}:write,dash:${READ_KEY}:read,rw:${rw}:readwrite,ops:${admin}:admin` });
+  try {
+    const res = await app.inject({ method: 'POST', url: '/v1/payments', headers: { ...headers(READ_KEY), 'idempotency-key': 'k1' }, payload: { nonsense: true } });
+    assert.deepEqual([res.statusCode, res.json().error.code], [403, 'FORBIDDEN']);
+    for (const key of [rw, admin]) {
+      const r = await app.inject({ method: 'POST', url: '/v1/payments', headers: { ...headers(key), 'idempotency-key': `k-${key[0]}` }, payload: { nonsense: true } });
+      assert.equal(r.statusCode, 400, `${key[0]} key passes the role check and fails validation`);
+      assert.equal(r.json().error.code, 'VALIDATION_FAILED');
+    }
+  } finally { await app.close(); }
+});
