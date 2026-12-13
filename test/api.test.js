@@ -96,3 +96,17 @@ test('API: list filters, anonymize and reconciliation (write keys only for the l
   const bad = await app.inject({ method: 'POST', url: '/v1/reconciliation', headers: { authorization: `Bearer ${WRITE_KEY}` }, payload: { from: '2030-01-02T00:00:00Z', to: '2030-01-01T00:00:00Z' } });
   assert.equal(bad.statusCode, 400);
 });
+
+test('API: a garbage disputes cursor is a 400, not an empty page; a replayed create writes no second audit record', async (t) => {
+  const records = /** @type {any[]} */ ([]);
+  const audit = { enabled: true, record: (/** @type {any} */ e) => { records.push(e); return true; }, start() {}, flush: async () => {}, close: async () => {} };
+  const { app } = await buildApp(fake, undefined, { audit });
+  t.after(() => app.close());
+  const bad = await app.inject({ method: 'GET', url: '/v1/disputes?cursor=garbage', headers: headers(READ_KEY) });
+  assert.equal(bad.statusCode, 400);
+  const first = await app.inject({ method: 'POST', url: '/v1/payments', headers: headers(WRITE_KEY, 'replay-audit-1'), payload: { amount: 1000, currency: 'EUR' } });
+  assert.equal(first.statusCode, 201);
+  const replay = await app.inject({ method: 'POST', url: '/v1/payments', headers: headers(WRITE_KEY, 'replay-audit-1'), payload: { amount: 1000, currency: 'EUR' } });
+  assert.equal(replay.headers['idempotent-replayed'], 'true');
+  assert.equal(records.filter((e) => e.action === 'atc-payments.payment.create').length, 1);
+});

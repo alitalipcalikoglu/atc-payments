@@ -93,7 +93,7 @@
  * @typedef {object} LedgerRow
  * @property {number} seq
  * @property {string} payment_id
- * @property {'charge'|'refund'} kind
+ * @property {'charge'|'refund'|'dispute'|'dispute_reversal'} kind
  * @property {number} amount           Signed minor units: charges positive, refunds negative.
  * @property {string} currency
  * @property {string} ref              Provider object id (PaymentIntent or Refund).

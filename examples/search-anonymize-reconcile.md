@@ -25,11 +25,11 @@ pay -X POST $PAYMENTS/v1/reconciliation -d '{ "from": "2026-10-01T00:00:00Z", "t
 ```
 
 ```json
-{ "checked": 118, "truncated": false, "repaired": 0,
+{ "checked": 118, "truncated": false, "nextFrom": null, "repaired": 0,
   "mismatches": [ { "id": "pay_...", "local": { "status": "pending", "amountRefunded": 0 }, "provider": { "status": "succeeded", "amountRefunded": 0 } } ] }
 ```
 
-Every payment created in the window (at most 200, oldest first; `truncated` says there are more) is read from Stripe and compared on status and refunded amount. A mismatch means a webhook was lost. `"repair": true` syncs each differing payment (same as `POST /v1/payments/:id/sync`). Run it after an outage of this service or of the webhook route.
+Every payment created in the window (at most 200, oldest first, and at most 25 s of Stripe calls per request; `truncated` says the window was cut and `nextFrom` is the `from` for the next call) is read from Stripe and compared on status and refunded amount. A refund that Stripe settled before the payment itself reached `succeeded` (webhooks out of order) is caught up by `repair`/`sync` from the refund rows. A mismatch means a webhook was lost. `"repair": true` syncs each differing payment (same as `POST /v1/payments/:id/sync`). Run it after an outage of this service or of the webhook route.
 
 ## Disputes
 

@@ -119,5 +119,26 @@ export class Database extends CoreDatabase {
     CREATE INDEX disputes_status ON disputes (status, evidence_due_by);
     CREATE INDEX disputes_payment ON disputes (payment_id);
     `,
+    `
+    -- Disputes move money too: 'dispute' (negative) when Stripe withdraws the funds, 'dispute_reversal'
+    -- (positive) when they are reinstated. SQLite cannot widen a CHECK in place, so the table is rebuilt
+    -- with its rows, sequence, index and append-only triggers.
+    CREATE TABLE ledger_v2 (
+      seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+      payment_id TEXT NOT NULL REFERENCES payments(id),
+      kind       TEXT NOT NULL CHECK (kind IN ('charge', 'refund', 'dispute', 'dispute_reversal')),
+      amount     INTEGER NOT NULL,
+      currency   TEXT NOT NULL,
+      ref        TEXT NOT NULL,
+      at         INTEGER NOT NULL,
+      UNIQUE (kind, ref)
+    );
+    INSERT INTO ledger_v2 (seq, payment_id, kind, amount, currency, ref, at) SELECT seq, payment_id, kind, amount, currency, ref, at FROM ledger;
+    DROP TABLE ledger;
+    ALTER TABLE ledger_v2 RENAME TO ledger;
+    CREATE INDEX ledger_payment ON ledger (payment_id, seq);
+    CREATE TRIGGER ledger_no_update BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
+    CREATE TRIGGER ledger_no_delete BEFORE DELETE ON ledger BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END;
+    `,
   ];
 }

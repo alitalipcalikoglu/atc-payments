@@ -25,7 +25,7 @@ export class Schemas {
       open: { type: 'string', enum: ['true', 'false'] },
       payment: Schemas.paymentId,
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', maxLength: 120 },
+      cursor: { type: 'string', pattern: '^[0-9]{1,15}~(dp|du)_[A-Za-z0-9]{6,64}$' },
     },
   };
   static evidence = {

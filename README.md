@@ -1,6 +1,6 @@
 # atc-payments
 
-Payments through Stripe's REST API with plain `fetch` (no SDK). Create PaymentIntents and refunds with client idempotency keys, receive Stripe's signed webhooks (HMAC checked in constant time, each event once), move payments through an explicit state machine, record every charge and refund in an append-only ledger, and publish `payment.*` / `refund.*` events to atc-webhook-out through a transactional outbox. Card data never reaches this service; the browser confirms with Stripe.js. HTTP only.
+Payments through Stripe's REST API with plain `fetch` (no SDK). Create PaymentIntents and refunds with client idempotency keys, receive Stripe's signed webhooks (HMAC checked in constant time, each event once), move payments through an explicit state machine, record every charge, refund and dispute movement in an append-only ledger, and publish `payment.*` / `refund.*` events to atc-webhook-out through a transactional outbox. Card data never reaches this service; the browser confirms with Stripe.js. HTTP only.
 
 Runtime dependencies: `fastify`, `@fastify/rate-limit`, `@atc-web/atc-service-core`. Storage is SQLite via `node:sqlite` (Node 22.13+).
 
@@ -66,7 +66,7 @@ Taking a payment end to end, idempotency, webhooks and the gateway route, refund
 | `STRIPE_SECRET_KEY` | empty | `sk_…` or `rk_…`; empty = provider disabled |
 | `STRIPE_WEBHOOK_SECRET` | empty | `whsec_…`; empty = webhook endpoint disabled |
 | `STRIPE_API_URL`, `STRIPE_TIMEOUT_MS`, `WEBHOOK_TOLERANCE_SEC` | `https://api.stripe.com`, `20000`, `300` | |
-| `CURRENCIES`, `MIN_AMOUNT`, `MAX_AMOUNT` | `usd,eur,gbp,try`, `50`, `99999999` | |
+| `CURRENCIES`, `MIN_AMOUNT`, `MAX_AMOUNT` | `usd,eur,gbp,try`, `50`, `99999999` | The minimum per currency is the higher of `MIN_AMOUNT` and Stripe's own minimum for that currency (`usd`/`eur` 50, `gbp` 30, `jpy` 50, …) |
 | `IDEMPOTENCY_TTL_HOURS`, `EVENT_RETENTION_DAYS` | `24`, `30` | |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `10000` | Events (both or neither) |
 | `OUTBOX_MS`, `OUTBOX_MAX_ATTEMPTS` | `2000`, `20` | Event delivery |

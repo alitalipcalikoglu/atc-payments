@@ -31,7 +31,8 @@ export class PaymentStore {
       ledgerInsert: raw.prepare('INSERT OR IGNORE INTO ledger (payment_id, kind, amount, currency, ref, at) VALUES (?, ?, ?, ?, ?, ?)'),
       ledgerOf: raw.prepare('SELECT * FROM ledger WHERE payment_id = ? ORDER BY seq'),
       ledgerPage: raw.prepare('SELECT * FROM ledger WHERE seq < ? ORDER BY seq DESC LIMIT ?'),
-      balance: raw.prepare('SELECT currency, SUM(CASE WHEN kind = \'charge\' THEN amount ELSE 0 END) AS charged, -SUM(CASE WHEN kind = \'refund\' THEN amount ELSE 0 END) AS refunded, SUM(amount) AS net, COUNT(*) AS entries FROM ledger GROUP BY currency ORDER BY currency'),
+      balance: raw.prepare('SELECT currency, SUM(CASE WHEN kind = \'charge\' THEN amount ELSE 0 END) AS charged, -SUM(CASE WHEN kind = \'refund\' THEN amount ELSE 0 END) AS refunded, -SUM(CASE WHEN kind IN (\'dispute\', \'dispute_reversal\') THEN amount ELSE 0 END) AS disputed, SUM(amount) AS net, COUNT(*) AS entries FROM ledger GROUP BY currency ORDER BY currency'),
+      succeededRefunded: raw.prepare('SELECT COALESCE(SUM(amount), 0) AS total FROM refunds WHERE payment_id = ? AND status = \'succeeded\''),
       idem: raw.prepare('SELECT * FROM idempotency WHERE key_id = ? AND idem_key = ?'),
       idemStart: raw.prepare("INSERT INTO idempotency (key_id, idem_key, scope, request_hash, state, created_at) VALUES (?, ?, ?, ?, 'in_progress', ?)"),
       idemDone: raw.prepare("UPDATE idempotency SET state = 'done', status_code = ?, response = ? WHERE key_id = ? AND idem_key = ?"),
@@ -136,13 +137,15 @@ export class PaymentStore {
   /** @param {string} paymentId */
   pendingRefunded(paymentId) { return Number(this.stmt.pendingRefunded.get(paymentId)?.n ?? 0); }
 
-  /** Idempotent: one entry per kind and provider ref. @param {string} paymentId @param {'charge'|'refund'} kind @param {number} amount @param {string} currency @param {string} ref @param {number} at */
+  /** Idempotent: one entry per kind and provider ref. @param {string} paymentId @param {import('../types.js').LedgerRow['kind']} kind @param {number} amount @param {string} currency @param {string} ref @param {number} at */
   ledger(paymentId, kind, amount, currency, ref, at) { return Number(this.stmt.ledgerInsert.run(paymentId, kind, amount, currency, ref, at).changes) === 1; }
   /** @param {string} paymentId @returns {LedgerRow[]} */
   ledgerOf(paymentId) { return /** @type {any} */ (this.stmt.ledgerOf.all(paymentId)); }
   /** @param {number} before @param {number} limit @returns {LedgerRow[]} */
   ledgerPage(before, limit) { return /** @type {any} */ (this.stmt.ledgerPage.all(before, limit)); }
-  balance() { return this.stmt.balance.all().map((r) => ({ currency: String(r.currency), charged: Number(r.charged), refunded: Number(r.refunded), net: Number(r.net), entries: Number(r.entries) })); }
+  balance() { return this.stmt.balance.all().map((r) => ({ currency: String(r.currency), charged: Number(r.charged), refunded: Number(r.refunded), disputed: Number(r.disputed), net: Number(r.net), entries: Number(r.entries) })); }
+  /** Sum of the refunds Stripe has settled for a payment, whatever the payment row says. @param {string} paymentId */
+  succeededRefunded(paymentId) { return Number(/** @type {any} */ (this.stmt.succeededRefunded.get(paymentId)).total); }
 
   /** @param {string} keyId @param {string} key */
   idem(keyId, key) { return /** @type {{ scope: string, request_hash: string, state: 'in_progress'|'done', status_code: number|null, response: string|null }|undefined} */ (/** @type {any} */ (this.stmt.idem.get(keyId, key))); }

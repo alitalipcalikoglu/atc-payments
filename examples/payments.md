@@ -28,4 +28,4 @@ const { error } = await stripe.confirmPayment({ elements, clientSecret, confirmP
 Pitfalls:
 - Treat the redirect to `return_url` as a hint only; ship the order on `payment.succeeded`.
 - `clientSecret` is only in the create response. Do not store it; create a new payment if you lose it.
-- `currency` must be one of `CURRENCIES`; `amount` between `MIN_AMOUNT` and `MAX_AMOUNT`. Metadata keys starting with `atc_` are reserved.
+- `currency` must be one of `CURRENCIES`; `amount` between the currency's minimum (the higher of `MIN_AMOUNT` and Stripe's minimum for it, e.g. 30 for `gbp`) and `MAX_AMOUNT`; the error message names the bounds. Metadata keys starting with `atc_` are reserved.

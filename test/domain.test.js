@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { StripeSignature } from '../src/net/stripe-signature.js';
+import { PaymentService } from '../src/domain/payment-service.js';
 import { FakeStripe } from './fake-stripe.js';
 import { manualClock, testService } from './helpers.js';
 
@@ -106,7 +107,7 @@ test('refunds: only after success, partial then rest, never above what is left, 
   assert.deepEqual([p2.refund.amount, p2.payment.status, p2.payment.amount_refunded], [200, 'refunded', 1000]);
   await assert.rejects(refund('refund-after-full', {}), code('INVALID_STATE'));
   assert.deepEqual(t.store.ledgerOf(payment.id).map((l) => l.amount), [1000, -300, -500, -200]);
-  assert.deepEqual(t.store.balance(), [{ currency: 'eur', charged: 1000, refunded: 1000, net: 0, entries: 4 }]);
+  assert.deepEqual(t.store.balance(), [{ currency: 'eur', charged: 1000, refunded: 1000, disputed: 0, net: 0, entries: 4 }]);
   assert.ok(outboxTypes(t).includes('payment.refunded'));
 
   // A pending refund holds its amount until the provider settles it.
@@ -234,4 +235,97 @@ test('dispute webhook: announced as payment.disputed without moving the payment;
   assert.deepEqual(JSON.parse(/** @type {any} */ (row).data), { id: p.id, dispute: { id: 'dp_1Abc', status: 'needs_response', reason: 'fraudulent', amount: 1500, currency: 'eur', event: 'charge.dispute.created' } });
   const other = fake.event('charge.dispute.created', { ...dispute, payment_intent: 'pi_foreign' });
   assert.equal(t.service.webhook(other.body, other.signature).outcome, 'unknown');
+});
+
+test('out-of-order webhooks: a refund settled before payment_intent.succeeded is applied when the payment succeeds, and sync re-derives it', async () => {
+  const t = testService(fake, WH);
+  const { payment } = /** @type {any} */ ((await create(t, 'ooo-refund-1')).body);
+  fake.transition(payment.provider_id, 'succeeded'); // Stripe moved on; its webhook is delayed
+  const re = { id: 're_early1', object: 'refund', amount: 400, payment_intent: payment.provider_id, status: 'succeeded', reason: null };
+  fake.refunds.set(re.id, re);
+  const early = fake.event('refund.updated', re);
+  assert.equal(t.service.webhook(early.body, early.signature).outcome, 'applied');
+  assert.deepEqual([t.service.get(payment.id).status, t.service.get(payment.id).amount_refunded], ['pending', 0], 'a pending payment cannot be partially refunded yet');
+  const ok = fake.event('payment_intent.succeeded', fake.intents.get(payment.provider_id));
+  assert.equal(t.service.webhook(ok.body, ok.signature).outcome, 'applied');
+  assert.deepEqual([t.service.get(payment.id).status, t.service.get(payment.id).amount_refunded], ['partially_refunded', 400]);
+  assert.deepEqual(t.store.ledgerOf(payment.id).map((l) => [l.kind, l.amount]), [['refund', -400], ['charge', 1000]]);
+  assert.ok(outboxTypes(t).includes('payment.partially_refunded'));
+
+  // The same situation repaired through sync() when the succeeded webhook was lost altogether.
+  const second = /** @type {any} */ ((await create(t, 'ooo-refund-2', { amount: 2000, currency: 'eur' })).body).payment;
+  fake.transition(second.provider_id, 'succeeded');
+  const re2 = { id: 're_early2', object: 'refund', amount: 2000, payment_intent: second.provider_id, status: 'succeeded', reason: null };
+  fake.refunds.set(re2.id, re2);
+  const early2 = fake.event('refund.updated', re2);
+  t.service.webhook(early2.body, early2.signature);
+  assert.equal(t.service.get(second.id).amount_refunded, 0);
+  const synced = await t.service.sync(second.id);
+  assert.deepEqual([synced.changed, synced.payment.status, synced.payment.amount_refunded], [true, 'refunded', 2000]);
+  assert.deepEqual((await t.service.reconcile({ from: Date.now() - 60_000, to: Date.now() + 60_000 })).mismatches, []);
+});
+
+test('disputes: funds withdrawn and reinstated are ledger entries; the balance shows the disputed amount', async () => {
+  const t = testService(fake, WH);
+  const p = /** @type {any} */ (await create(t, 'dispute-ledger-1', { amount: 1500, currency: 'eur' })).body.payment;
+  const ok = fake.transition(p.provider_id, 'succeeded');
+  t.service.webhook(ok.body, ok.signature);
+  const dispute = { id: 'dp_ledger1', object: 'dispute', amount: 1500, currency: 'eur', reason: 'fraudulent', status: 'needs_response', payment_intent: p.provider_id, charge: 'ch_1' };
+  for (const type of ['charge.dispute.created', 'charge.dispute.funds_withdrawn']) {
+    const ev = fake.event(type, dispute);
+    assert.equal(t.service.webhook(ev.body, ev.signature).outcome, 'applied');
+  }
+  const again = fake.event('charge.dispute.funds_withdrawn', dispute);
+  t.service.webhook(again.body, again.signature);
+  assert.deepEqual(t.store.ledgerOf(p.id).map((l) => [l.kind, l.amount, l.ref]), [['charge', 1500, p.provider_id], ['dispute', -1500, 'dp_ledger1']], 'withdrawn once per dispute');
+  assert.deepEqual(t.store.balance(), [{ currency: 'eur', charged: 1500, refunded: 0, disputed: 1500, net: 0, entries: 2 }]);
+  const won = fake.event('charge.dispute.funds_reinstated', { ...dispute, status: 'won' });
+  t.service.webhook(won.body, won.signature);
+  assert.deepEqual(t.store.balance(), [{ currency: 'eur', charged: 1500, refunded: 0, disputed: 0, net: 1500, entries: 3 }]);
+  assert.equal(t.service.get(p.id).status, 'succeeded', 'the payment state is untouched');
+});
+
+test('outbox: delivery stops at the first failing row so consumers see events in order', async () => {
+  const clock = manualClock();
+  const t = testService(fake, WH, { now: clock.now });
+  const { payment } = /** @type {any} */ ((await create(t, 'outbox-order-1')).body);
+  const ok = fake.transition(payment.provider_id, 'succeeded');
+  t.service.webhook(ok.body, ok.signature);
+  assert.deepEqual(outboxTypes(t), ['payment.created', 'payment.succeeded']);
+  /** @type {string[]} */ const sent = [];
+  let failCreated = true;
+  const publisher = /** @type {any} */ ({ publish: async (/** @type {any} */ e) => { if (failCreated && e.type === 'payment.created') throw new Error('503'); sent.push(e.type); } });
+  assert.equal(await t.service.publishDue(publisher), 0);
+  assert.deepEqual(sent, [], 'payment.succeeded waited behind the failed payment.created');
+  failCreated = false;
+  clock.advance(1_500);
+  assert.equal(await t.service.publishDue(publisher), 2);
+  assert.deepEqual(sent, ['payment.created', 'payment.succeeded']);
+});
+
+test('reconcile: the wall-clock budget cuts the window and names where to continue', async () => {
+  const clock = manualClock();
+  const t = testService(fake, WH, { now: clock.now });
+  const a = /** @type {any} */ (await create(t, 'budget-1')).body.payment;
+  clock.advance(10);
+  const b = /** @type {any} */ (await create(t, 'budget-2')).body.payment;
+  const win = { from: clock.now() - 60_000, to: clock.now() + 60_000 };
+  const realNow = t.service.now;
+  // Every call to the clock from inside reconcile() costs more than the budget: only the first payment is checked.
+  t.service.now = () => { clock.advance(PaymentService.RECONCILE_BUDGET_MS); return realNow(); };
+  const r = await t.service.reconcile(win);
+  t.service.now = realNow;
+  assert.deepEqual([r.checked, r.truncated, r.nextFrom], [1, true, t.service.get(a.id).created_at + 1]);
+  const rest = await t.service.reconcile({ from: /** @type {number} */ (r.nextFrom), to: win.to });
+  assert.deepEqual([rest.checked, rest.truncated, rest.nextFrom], [1, false, null]);
+  assert.equal(t.store.payment(b.id)?.id, b.id);
+});
+
+test('create: the minimum amount is the higher of MIN_AMOUNT and the provider minimum of the currency', async () => {
+  const t = testService(fake, { ...WH, MIN_AMOUNT: '1', CURRENCIES: 'eur,jpy,gbp' });
+  assert.equal(t.service.minAmount('gbp'), 30);
+  assert.equal(t.service.minAmount('jpy'), 50);
+  await assert.rejects(create(t, 'min-eur-1', { amount: 49, currency: 'EUR' }), code('INVALID_ARGUMENT'));
+  await assert.rejects(create(t, 'min-gbp-1', { amount: 29, currency: 'GBP' }), code('INVALID_ARGUMENT'));
+  assert.equal(/** @type {any} */ (await create(t, 'min-gbp-2', { amount: 30, currency: 'GBP' })).body.payment.amount, 30);
 });

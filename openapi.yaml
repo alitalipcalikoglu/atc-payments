@@ -278,10 +278,11 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [checked, truncated, mismatches, repaired]
+                required: [checked, truncated, nextFrom, mismatches, repaired]
                 properties:
                   checked: { type: integer }
-                  truncated: { type: boolean, description: More payments than the 200 checked lie in the window. }
+                  truncated: { type: boolean, description: The window was cut, by the 200-payment cap or the 25 s time budget; continue from nextFrom. }
+                  nextFrom: { type: [integer, 'null'], description: Epoch milliseconds to pass as from in the next call when truncated. }
                   mismatches: { type: array, items: { type: object, properties: { id: { type: string }, local: { type: object }, provider: { type: object } } } }
                   repaired: { type: integer }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -580,10 +581,10 @@ components:
       properties:
         seq: { type: integer }
         paymentId: { type: string }
-        kind: { type: string, enum: [charge, refund] }
+        kind: { type: string, enum: [charge, refund, dispute, dispute_reversal] }
         amount: { type: integer, description: Signed minor units. }
         currency: { type: string }
-        ref: { type: string, description: Stripe PaymentIntent or Refund id. }
+        ref: { type: string, description: Stripe PaymentIntent, Refund or Dispute id. }
         at: { type: string, format: date-time }
     Dispute:
       type: object
@@ -600,7 +601,7 @@ components:
         submittedBy: { type: [string, "null"] }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
-    Balance: { type: object, properties: { currency: { type: string }, charged: { type: integer }, refunded: { type: integer }, net: { type: integer }, entries: { type: integer } } }
+    Balance: { type: object, properties: { currency: { type: string }, charged: { type: integer }, refunded: { type: integer }, disputed: { type: integer, description: Withdrawn by open or lost disputes, net of reinstated funds. }, net: { type: integer }, entries: { type: integer } } }
     PaymentDetail:
       type: object
       required: [payment, refunds, disputes, ledger, refundable]

@@ -15,7 +15,7 @@ With `WEBHOOK_OUT_URL` and `WEBHOOK_OUT_API_KEY` (a `publish` key), every change
 { "type": "payment.succeeded", "data": { "id": "pay_…", "status": "succeeded", "amount": 2500, "currency": "eur", "amountRefunded": 0, "metadata": { "order": "1042" }, "providerId": "pi_…" }, "idempotencyKey": "atc-payments:17" }
 ```
 
-Events are written to an outbox in the same transaction as the change and delivered every `OUTBOX_MS` (2 s), in order, with exponential backoff on failure (1 s doubling, at most 10 min) up to `OUTBOX_MAX_ATTEMPTS`. The idempotency key makes a repeated delivery a no-op in atc-webhook-out. `/v1/stats` shows `outbox.pending` and `outbox.dead`.
+Events are written to an outbox in the same transaction as the change and delivered every `OUTBOX_MS` (2 s), in order, with exponential backoff on failure (1 s doubling, at most 10 min) up to `OUTBOX_MAX_ATTEMPTS`. Order is strict: a delivery pass stops at the first failing event, so `payment.succeeded` is never seen before that payment's `payment.created`; the events behind a failing one wait for its retry (a dead event, past `OUTBOX_MAX_ATTEMPTS`, no longer blocks). The idempotency key makes a repeated delivery a no-op in atc-webhook-out. `/v1/stats` shows `outbox.pending` and `outbox.dead`.
 
 Without atc-webhook-out configured, nothing is queued.
 

@@ -4,7 +4,7 @@ A customer's bank can dispute a card payment (a chargeback). Stripe takes the mo
 
 ## How disputes arrive
 
-Enable `charge.dispute.created`, `charge.dispute.updated` and `charge.dispute.closed` on the Stripe webhook endpoint. Each delivery updates the dispute row, queues a `payment.disputed` event and writes an `atc-payments.payment.disputed` audit event. The payment's own state does not change.
+Enable `charge.dispute.created`, `charge.dispute.updated`, `charge.dispute.funds_withdrawn`, `charge.dispute.funds_reinstated` and `charge.dispute.closed` on the Stripe webhook endpoint. Each delivery updates the dispute row, queues a `payment.disputed` event and writes an `atc-payments.payment.disputed` audit event. The payment's own state does not change; the money does: `funds_withdrawn` adds a negative `dispute` ledger entry and `funds_reinstated` a positive `dispute_reversal` one, so `GET /v1/ledger` balances carry a `disputed` figure.
 
 ```bash
 curl "$PAY/v1/disputes?open=true" -H "Authorization: Bearer $READ_KEY"
