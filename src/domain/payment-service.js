@@ -381,7 +381,7 @@ export class PaymentService {
     for (const c of ledger.keys()) bucket(c);
     return {
       checkedAt: new Date(this.now()).toISOString(),
-      items: [...byCurrency.entries()].sort(([a], [b2]) => a.localeCompare(b2)).map(([currency, v]) => ({ currency, provider: { available: v.available, pending: v.pending, total: v.available + v.pending }, ledgerNet: ledger.get(currency) ?? 0, delta: v.available + v.pending - (ledger.get(currency) ?? 0) })),
+      currencies: [...byCurrency.entries()].sort(([a], [b2]) => a.localeCompare(b2)).map(([currency, v]) => ({ currency, provider: { available: v.available, pending: v.pending, total: v.available + v.pending }, ledgerNet: ledger.get(currency) ?? 0, delta: v.available + v.pending - (ledger.get(currency) ?? 0) })),
     };
   }
 

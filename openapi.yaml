@@ -855,10 +855,11 @@ components:
         syncedAt: { type: string, format: date-time }
     BalanceReport:
       type: object
-      required: [checkedAt, items]
+      required: [checkedAt, currencies]
       properties:
         checkedAt: { type: string, format: date-time }
-        items:
+        currencies:
+          description: One entry per currency, sorted by currency code; an aggregate, not a paged list.
           type: array
           items:
             type: object

@@ -121,14 +121,14 @@ test('payouts and balance: mirrored from the provider, paged newest first, statu
   await deliver(app, fake.transition(p.provider.id, 'succeeded'));
   fake.balance = { available: [{ amount: 7_700, currency: 'eur' }, { amount: 500, currency: 'usd' }], pending: [{ amount: 2_000, currency: 'eur' }] };
   const b = (await app.inject({ url: '/v1/balance', headers: headers(READ_KEY) })).json();
-  assert.deepEqual(b.items, [
+  assert.deepEqual(b.currencies, [
     { currency: 'eur', provider: { available: 7_700, pending: 2_000, total: 9_700 }, ledgerNet: 10_000, delta: -300 },
     { currency: 'usd', provider: { available: 500, pending: 0, total: 500 }, ledgerNet: 0, delta: 500 },
   ]);
   assert.equal(b.checkedAt, new Date(clock.now()).toISOString());
   // Reconciliation with payouts: payment check plus payout sync plus balance in one answer.
   const rc = (await app.inject({ method: 'POST', url: '/v1/reconciliation', headers: headers(WRITE_KEY), payload: { from: new Date(clock.now() - 86_400_000).toISOString(), to: new Date(clock.now() + 1000).toISOString(), payouts: true } })).json();
-  assert.deepEqual([rc.checked, rc.mismatches, rc.payouts.synced, rc.payouts.balance.items[0].delta], [1, [], 3, -300]);
+  assert.deepEqual([rc.checked, rc.mismatches, rc.payouts.synced, rc.payouts.balance.currencies[0].delta], [1, [], 3, -300]);
   assert.equal((await app.inject({ method: 'POST', url: '/v1/reconciliation', headers: headers(WRITE_KEY), payload: { from: new Date(clock.now() - 86_400_000).toISOString(), to: new Date(clock.now() + 1000).toISOString() } })).json().payouts, null);
   await app.close();
 });

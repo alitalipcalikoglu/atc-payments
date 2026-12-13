@@ -25,7 +25,7 @@ pay $PAY/v1/balance
 
 ```json
 { "checkedAt": "2026-10-14T10:05:00.000Z",
-  "items": [ { "currency": "eur", "provider": { "available": 7700, "pending": 2000, "total": 9700 }, "ledgerNet": 10000, "delta": -300 } ] }
+  "currencies": [ { "currency": "eur", "provider": { "available": 7700, "pending": 2000, "total": 9700 }, "ledgerNet": 10000, "delta": -300 } ] }
 ```
 
 Live: one Stripe call per request. `ledgerNet` is the sum of every ledger entry in that currency (charges, refunds, reversals, dispute funds); `delta` = provider total − ledger net. A negative delta of a few percent is Stripe's fees; a large negative delta is payouts already made (the ledger never subtracts payouts); a positive delta is money at Stripe the ledger does not know about (charges made outside this service, a reversed dispute not yet mirrored). The number is a prompt to look, not a reconciliation by itself.
@@ -42,4 +42,4 @@ The usual payment comparison, plus `payouts: { synced, balance }`: the mirror is
 
 - Payouts and the balance need the Stripe key to allow reading them: a restricted key must include Payouts and Balance read access, or the calls answer `422 PROVIDER_REJECTED`.
 - The mirror reads one page of 100: a payout older than the 100 newest whose status changes afterwards is not refreshed. With daily payouts that is three months.
-- Multi-currency accounts list one `items` entry per currency; a currency with ledger entries but no provider balance shows `provider.total: 0`.
+- Multi-currency accounts list one `currencies` entry per currency; a currency with ledger entries but no provider balance shows `provider.total: 0`.
