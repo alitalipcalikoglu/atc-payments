@@ -238,7 +238,7 @@ export class PaymentsApi {
       });
       return send(reply, out);
     });
-    api.get('/customers/:id/payment-methods', { ...read, schema: { params: Schemas.customerParams } }, async (request) => ({ items: (await s.paymentMethods(cid(request))).map(Views.paymentMethod) }));
+    api.get('/customers/:id/payment-methods', { ...read, schema: { params: Schemas.customerParams } }, async (request) => ({ items: (await s.paymentMethods(cid(request))).map(Views.paymentMethod), nextCursor: null }));
     api.delete('/customers/:id/payment-methods/:pmId', { config: { audit: AuditClient.route('atc-payments.paymentMethod.detach', customerTarget, (r) => ({ paymentMethod: /** @type {any} */ (r.params).pmId })) }, ...write, schema: { params: Schemas.paymentMethodParams } }, async (request, reply) => {
       await s.detachPaymentMethod(cid(request), /** @type {{ pmId: string }} */ (request.params).pmId);
       return reply.code(204).send();

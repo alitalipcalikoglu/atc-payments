@@ -25,7 +25,7 @@ In the browser, Stripe.js collects the card and confirms the SetupIntent (`strip
 
 ```bash
 pay $PAY/v1/customers/cst_mv8…/payment-methods
-# { "items": [ { "id": "pm_…", "type": "card", "brand": "visa", "last4": "4242", "expMonth": 12, "expYear": 2030, "createdAt": "…" } ] }
+# { "items": [ { "id": "pm_…", "type": "card", "brand": "visa", "last4": "4242", "expMonth": 12, "expYear": 2030, "createdAt": "…" } ], "nextCursor": null }
 ```
 
 The list comes from Stripe at request time (first 100). Card numbers never reach this service.

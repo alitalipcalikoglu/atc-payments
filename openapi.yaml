@@ -538,7 +538,7 @@ paths:
       summary: Saved payment methods of a customer (read live from Stripe)
       tags: [customers]
       responses:
-        "200": { description: The methods (first 100)., content: { application/json: { schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/PaymentMethod" } } } } } } }
+        "200": { description: "The methods (first 100). The list is not paged: nextCursor is always null.", content: { application/json: { schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/PaymentMethod" } }, nextCursor: { type: string, nullable: true, description: Always null; the provider returns at most 100 methods per customer. } } } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }

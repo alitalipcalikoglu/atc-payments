@@ -44,7 +44,7 @@ test('customers: created once per idempotency key, listed and read; setup intent
 test('customers: saved methods are listed live, charged off-session (success, decline, manual capture) and detached', async () => {
   const { app, store } = await buildApp(fake);
   const c = (await app.inject({ method: 'POST', url: '/v1/customers', headers: headers(WRITE_KEY, idem()), payload: { email: 'ada@example.com' } })).json().customer;
-  assert.deepEqual((await app.inject({ url: `/v1/customers/${c.id}/payment-methods`, headers: headers(READ_KEY) })).json(), { items: [] });
+  assert.deepEqual((await app.inject({ url: `/v1/customers/${c.id}/payment-methods`, headers: headers(READ_KEY) })).json(), { items: [], nextCursor: null });
   const pm = fake.attachPaymentMethod(c.provider.id);
   const bad = fake.attachPaymentMethod(c.provider.id, { decline: true, last4: '0002' });
   const other = fake.attachPaymentMethod('cus_someone_else');
