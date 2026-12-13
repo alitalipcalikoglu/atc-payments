@@ -28,8 +28,10 @@ test('dispute.evidence_due: warned once per open dispute inside DISPUTE_WARN_HOU
   let list = (await app.inject({ url: '/v1/disputes?open=true', headers: headers(READ_KEY) })).json().items;
   assert.deepEqual([list[0].dueSoon, list[0].dueWarnedAt], [false, null]);
   assert.match((await app.inject({ url: '/metrics', headers: headers(READ_KEY) })).body, /payments_disputes_due_soon 0\n/);
-  // Five days later the deadline is 2 days away: one warning, then silence.
-  clock.advance(5 * 86_400_000);
+  // Five days later the deadline is 2 days away: one warning, then silence. The fake stamps the
+  // deadline in whole seconds from the wall clock, which may have ticked past the manual clock's
+  // start, so one extra minute keeps the deadline inside the window on any second boundary.
+  clock.advance(5 * 86_400_000 + 60_000);
   assert.deepEqual(service.alerts(), { disputesWarned: 1, webhookSilent: false });
   assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
   const due = outbox(store).filter(([t]) => t === 'dispute.evidence_due');
