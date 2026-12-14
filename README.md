@@ -61,7 +61,7 @@ Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_A
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Payments, customers, payouts, ledger, disputes and provider events page newest first. Payments have `pay_<time><random>` ids, customers `cst_<time><random>` (the platform's one id format; Stripe's own `cus_`/`pm_`/`po_` ids appear under `provider` or as the method and payout ids).
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Cursors are opaque; one the list did not issue is `400 INVALID_CURSOR`. Payments, customers, payouts, ledger, disputes and provider events page newest first. Payments have `pay_<time><random>` ids, customers `cst_<time><random>` (the platform's one id format; Stripe's own `cus_`/`pm_`/`po_` ids appear under `provider` or as the method and payout ids).
 - Payment creation, captures, refunds, customers and setup intents keep this service's own `Idempotency-Key` handling: the key is required, kept for `IDEMPOTENCY_TTL_HOURS` (default 24) and scoped to the API key and the caller behind it (the console's `X-Actor`, an end-user `X-Access-Token`); a repeat replays the first answer (the client secret is fetched from Stripe again rather than stored), while another body or another caller is `409 IDEMPOTENCY_MISMATCH`.
 
 ## Examples

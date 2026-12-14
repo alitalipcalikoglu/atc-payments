@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { Cursor } from '@atc-web/atc-service-core/pagination';
 import { FakeStripe } from './fake-stripe.js';
 import { READ_KEY, WRITE_KEY, buildApp, headers } from './helpers.js';
 
@@ -47,7 +48,7 @@ test('API: create with Idempotency-Key, replay, list, detail, webhook, refund, l
   assert.deepEqual([detail.refunds, detail.ledger, detail.refundable], [[], [], 0]);
 
   const ev = fake.transition(payment.provider.id, 'succeeded');
-  const bad = await app.inject({ method: 'POST', url: '/v1/webhooks/stripe', payload: ev.body, headers: { 'content-type': 'application/json', 'stripe-signature': ev.signature.replace(/v1=./, 'v1=0') } });
+  const bad = await app.inject({ method: 'POST', url: '/v1/webhooks/stripe', payload: ev.body, headers: { 'content-type': 'application/json', 'stripe-signature': FakeStripe.tamper(ev.signature) } });
   assert.deepEqual([bad.statusCode, JSON.parse(bad.body).error.code], [400, 'INVALID_SIGNATURE']);
   const hook = await app.inject({ method: 'POST', url: '/v1/webhooks/stripe', payload: ev.body, headers: { 'content-type': 'application/json; charset=utf-8', 'stripe-signature': ev.signature } });
   assert.deepEqual([hook.statusCode, JSON.parse(hook.body).outcome], [200, 'applied']);
@@ -61,12 +62,14 @@ test('API: create with Idempotency-Key, replay, list, detail, webhook, refund, l
   assert.deepEqual([after.refunds.length, after.ledger.map((/** @type {any} */ l) => l.amount), after.refundable], [1, [2500, -500], 2000]);
   const ledger = JSON.parse((await app.inject({ url: '/v1/ledger?limit=1', headers: headers(READ_KEY) })).body);
   assert.deepEqual([ledger.items[0].amount, ledger.balance[0].net, typeof ledger.nextCursor], [-500, 2000, 'string']);
+  const ledger2 = JSON.parse((await app.inject({ url: `/v1/ledger?limit=1&cursor=${ledger.nextCursor}`, headers: headers(READ_KEY) })).body);
+  assert.deepEqual([ledger2.items.map((/** @type {any} */ l) => l.amount), ledger2.nextCursor], [[2500], null], 'the next ledger page is the older entry');
   const list = JSON.parse((await app.inject({ url: '/v1/payments?status=partially_refunded', headers: headers(READ_KEY) })).body);
   assert.deepEqual(list.items.map((/** @type {any} */ p) => p.id), [payment.id]);
   const events = JSON.parse((await app.inject({ url: '/v1/provider-events', headers: headers(READ_KEY) })).body);
   assert.equal(events.items[0].outcome, 'applied');
   assert.equal(events.nextCursor, null, 'one event, one page');
-  const older = JSON.parse((await app.inject({ url: `/v1/provider-events?cursor=${encodeURIComponent(`${Date.parse(events.items[0].receivedAt)}~${events.items[0].id}`)}`, headers: headers(READ_KEY) })).body);
+  const older = JSON.parse((await app.inject({ url: `/v1/provider-events?cursor=${Cursor.encode({ at: Date.parse(events.items[0].receivedAt), id: events.items[0].id })}`, headers: headers(READ_KEY) })).body);
   assert.deepEqual([older.items, older.nextCursor], [[], null], 'the cursor excludes the row it names');
   const stats = JSON.parse((await app.inject({ url: '/v1/stats', headers: headers(READ_KEY) })).body);
   assert.deepEqual([stats.provider, stats.byStatus.partially_refunded, stats.volume24h[0].amount, stats.outbox.pending], ['stripe', 1, 2500, 0], 'without atc-webhook-out nothing is queued');
@@ -103,7 +106,23 @@ test('API: a garbage disputes cursor is a 400, not an empty page; a replayed cre
   const { app } = await buildApp(fake, undefined, { audit });
   t.after(() => app.close());
   const bad = await app.inject({ method: 'GET', url: '/v1/disputes?cursor=garbage', headers: headers(READ_KEY) });
-  assert.equal(bad.statusCode, 400);
+  assert.deepEqual([bad.statusCode, bad.json().error.code], [400, 'INVALID_CURSOR']);
+  // Regression: every list cursor is the core opaque cursor; garbage, wrong-shape (another list's id) and the old `<ms>~<id>` / seq forms are 400 INVALID_CURSOR.
+  const enc = (/** @type {unknown} */ v) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const cases = {
+    '/v1/payments': ['1758000000000~pay_mgx1k2ab0123456789abcdef', enc({ at: 1, id: 'cst_mgx1k2ab0123456789abcdef' }), enc({ at: '1', id: 'pay_mgx1k2ab0123456789abcdef' })],
+    '/v1/customers': ['1758000000000~cst_mgx1k2ab0123456789abcdef', enc({ at: 1, id: 'pay_mgx1k2ab0123456789abcdef' })],
+    '/v1/payouts': ['1758000000~po_abcdef123', enc({ at: 1, id: 'dp_abcdef123' })],
+    '/v1/disputes': ['1758000000000~dp_abcdef123', enc({ at: 1, id: 'po_abcdef123' }), enc([1])],
+    '/v1/provider-events': ['1758000000000~evt_1', enc({ at: 1 }), enc({ at: 1, id: '' })],
+    '/v1/ledger': ['12', enc({ seq: 0 }), enc({ at: 1, id: 'x' })],
+  };
+  for (const [url, bads] of Object.entries(cases)) {
+    for (const cursor of bads) {
+      const r = await app.inject({ url: `${url}?cursor=${encodeURIComponent(cursor)}`, headers: headers(READ_KEY) });
+      assert.deepEqual([r.statusCode, r.json().error.code], [400, 'INVALID_CURSOR'], `${url} ${cursor}`);
+    }
+  }
   const first = await app.inject({ method: 'POST', url: '/v1/payments', headers: headers(WRITE_KEY, 'replay-audit-1'), payload: { amount: 1000, currency: 'EUR' } });
   assert.equal(first.statusCode, 201);
   const replay = await app.inject({ method: 'POST', url: '/v1/payments', headers: headers(WRITE_KEY, 'replay-audit-1'), payload: { amount: 1000, currency: 'EUR' } });

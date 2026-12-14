@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { FakeStripe } from './fake-stripe.js';
 import { PaymentState } from '../src/domain/payment-state.js';
 import { StripeClient } from '../src/net/stripe-client.js';
 import { StripeSignature } from '../src/net/stripe-signature.js';
@@ -33,4 +34,13 @@ test('state machine: allowed and refused transitions, provider mapping', () => {
 test('stripe client: bracket form encoding', () => {
   assert.equal(StripeClient.encode({ amount: 1000, currency: 'eur', metadata: { order: '42', note: 'a b' }, automatic_payment_methods: { enabled: true }, skip: undefined }).toString(),
     'amount=1000&currency=eur&metadata%5Border%5D=42&metadata%5Bnote%5D=a+b&automatic_payment_methods%5Benabled%5D=true');
+});
+
+test('FakeStripe.tamper always changes the signature, also when its first hex digit is 0 (regression: the API test failed one run in sixteen)', () => {
+  for (const first of '0123456789abcdef') {
+    const header = `t=1758000000,v1=${first}${'a'.repeat(63)}`;
+    const tampered = FakeStripe.tamper(header);
+    assert.notEqual(tampered, header, first);
+    assert.match(tampered, /^t=1758000000,v1=[0-9a-f]{64}$/);
+  }
 });

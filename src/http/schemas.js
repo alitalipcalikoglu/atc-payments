@@ -1,5 +1,7 @@
 /** JSON Schemas for the HTTP surface. */
 export class Schemas {
+  /** Opaque list cursor (core `Cursor`); its content is checked when it is decoded. */
+  static cursor = { type: 'string', minLength: 1, maxLength: 512 };
   static paymentId = { type: 'string', pattern: '^pay_[0-9a-z]{6,12}[0-9a-f]{16}$' };
   static customerId = { type: 'string', pattern: '^cst_[0-9a-z]{6,12}[0-9a-f]{16}$' };
   static paymentMethodId = { type: 'string', pattern: '^pm_[A-Za-z0-9]{6,64}$' };
@@ -34,10 +36,10 @@ export class Schemas {
     properties: {
       email: { type: 'string', maxLength: 254 },
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', pattern: '^[0-9]{1,15}~cst_[0-9a-z]{6,12}[0-9a-f]{16}$' },
+      cursor: Schemas.cursor,
     },
   };
-  static payoutsQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}~po_[A-Za-z0-9]{6,64}$' } } };
+  static payoutsQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: Schemas.cursor } };
   static refund = {
     type: 'object', additionalProperties: false,
     properties: { amount: { type: 'integer', minimum: 1, maximum: 99_999_999 }, reason: { type: 'string', enum: ['duplicate', 'fraudulent', 'requested_by_customer'] } },
@@ -51,7 +53,7 @@ export class Schemas {
       open: { type: 'string', enum: ['true', 'false'] },
       payment: Schemas.paymentId,
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', pattern: '^[0-9]{1,15}~(dp|du)_[A-Za-z0-9]{6,64}$' },
+      cursor: Schemas.cursor,
     },
   };
   static evidence = {
@@ -77,10 +79,10 @@ export class Schemas {
       metaKey: { type: 'string', pattern: '^[A-Za-z0-9_.-]{1,40}$' },
       metaValue: { type: 'string', maxLength: 500 },
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', pattern: '^[0-9]{1,15}~pay_[0-9a-z]{6,12}[0-9a-f]{16}$' },
+      cursor: Schemas.cursor,
     },
   };
   static reconcile = { type: 'object', additionalProperties: false, required: ['from', 'to'], properties: { from: { type: 'string', format: 'date-time' }, to: { type: 'string', format: 'date-time' }, repair: { type: 'boolean' }, payouts: { type: 'boolean' } } };
-  static ledgerQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}$' } } };
-  static eventsQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', pattern: '^[0-9]{1,15}~[^\\u0000-\\u001f]{1,255}$' } } };
+  static ledgerQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: Schemas.cursor } };
+  static eventsQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: Schemas.cursor } };
 }

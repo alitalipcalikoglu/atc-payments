@@ -209,14 +209,14 @@ paths:
         - { name: metaKey, in: query, schema: { type: string, pattern: "^[A-Za-z0-9_.-]{1,40}$" }, description: With metaValue, payments whose metadata has this value (for example an order number). }
         - { name: metaValue, in: query, schema: { type: string, maxLength: 500 } }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
-        - { name: cursor, in: query, schema: { type: string }, description: "`nextCursor` of the previous page." }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: One page.
           content:
             application/json:
-              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Payment" } }, nextCursor: { type: [string, "null"] } } }
-        "400": { $ref: "#/components/responses/BadRequest" }
+              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Payment" } }, nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. } } }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -394,7 +394,7 @@ paths:
       tags: [ledger]
       parameters:
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$" } }
-        - { name: cursor, in: query, schema: { type: string, pattern: "^[0-9]{1,15}$" } }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: One page.
@@ -406,8 +406,8 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/LedgerEntry" } }
                   balance: { type: array, items: { $ref: "#/components/schemas/Balance" } }
-                  nextCursor: { type: [string, "null"] }
-        "400": { $ref: "#/components/responses/BadRequest" }
+                  nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -418,7 +418,7 @@ paths:
       tags: [webhooks]
       parameters:
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
-        - { name: cursor, in: query, description: Opaque `nextCursor` from the previous page., schema: { type: string, maxLength: 272 } }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Newest first.
@@ -440,7 +440,7 @@ paths:
                         outcome: { type: string, enum: [applied, ignored, unknown] }
                         detail: { type: [string, "null"] }
                         receivedAt: { type: string, format: date-time }
-        "400": { $ref: "#/components/responses/BadRequest" }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -484,14 +484,14 @@ paths:
       parameters:
         - { name: email, in: query, schema: { type: string, maxLength: 254 }, description: Exact match ignoring case. }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
-        - { name: cursor, in: query, schema: { type: string }, description: "`nextCursor` of the previous page." }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: One page.
           content:
             application/json:
-              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Customer" } }, nextCursor: { type: [string, "null"] } } }
-        "400": { $ref: "#/components/responses/BadRequest" }
+              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Customer" } }, nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. } } }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -538,7 +538,7 @@ paths:
       summary: Saved payment methods of a customer (read live from Stripe)
       tags: [customers]
       responses:
-        "200": { description: "The methods (first 100). The list is not paged: nextCursor is always null.", content: { application/json: { schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/PaymentMethod" } }, nextCursor: { type: string, nullable: true, description: Always null; the provider returns at most 100 methods per customer. } } } } } }
+        "200": { description: "The methods (first 100). The list is not paged: nextCursor is always null.", content: { application/json: { schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/PaymentMethod" } }, nextCursor: { type: "null", description: Always null; the provider returns at most 100 methods per customer. } } } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -569,14 +569,14 @@ paths:
       tags: [payouts]
       parameters:
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" }, description: "1-100, default 50." }
-        - { name: cursor, in: query, schema: { type: string }, description: "`nextCursor` of the previous page." }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: One page; `syncedAt` is when the mirror was last refreshed (null when never, for example with `PAYOUT_SYNC_MINUTES=0`).
           content:
             application/json:
-              schema: { type: object, required: [items, syncedAt, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Payout" } }, syncedAt: { type: [string, "null"], format: date-time }, nextCursor: { type: [string, "null"] } } }
-        "400": { $ref: "#/components/responses/BadRequest" }
+              schema: { type: object, required: [items, syncedAt, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Payout" } }, syncedAt: { type: [string, "null"], format: date-time }, nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. } } }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -604,7 +604,7 @@ paths:
         - { name: open, in: query, schema: { type: string, enum: ["true", "false"] } }
         - { name: payment, in: query, schema: { type: string, pattern: "^pay_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
-        - { name: cursor, in: query, schema: { type: string, maxLength: 120 } }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: One page.
@@ -615,8 +615,8 @@ paths:
                 required: [items, nextCursor]
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/Dispute" } }
-                  nextCursor: { type: [string, "null"] }
-        "400": { $ref: "#/components/responses/BadRequest" }
+                  nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -723,11 +723,13 @@ components:
       scheme: bearer
       description: "`PAYMENTS_API_KEYS=id:secret:role`; role `read` or `write`."
   parameters:
+    Cursor: { name: cursor, in: query, required: false, description: "Opaque `nextCursor` from the previous page of the same list; anything else is `400 INVALID_CURSOR`.", schema: { type: string, minLength: 1, maxLength: 512 } }
     PaymentParam: { name: id, in: path, required: true, schema: { type: string, pattern: "^pay_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
     DisputeParam: { name: id, in: path, required: true, schema: { type: string, pattern: "^(dp|du)_[A-Za-z0-9]{6,64}$" } }
     CustomerParam: { name: id, in: path, required: true, schema: { type: string, pattern: "^cst_[0-9a-z]{6,12}[0-9a-f]{16}$" } }
     IdempotencyKey: { name: idempotency-key, in: header, required: true, schema: { type: string, pattern: "^[A-Za-z0-9._:-]{8,255}$" } }
   responses:
+    ListBadRequest: { description: "`VALIDATION_FAILED` (malformed query) or `INVALID_CURSOR` (a `cursor` this list did not issue).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     BadRequest: { description: "`VALIDATION_FAILED`, `INVALID_ARGUMENT` or `IDEMPOTENCY_KEY_REQUIRED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Unauthorized: { description: Missing or invalid API key., headers: { www-authenticate: { schema: { type: string, const: Bearer } } }, content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Forbidden: { description: "`FORBIDDEN`: role.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }

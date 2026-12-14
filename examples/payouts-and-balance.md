@@ -12,7 +12,7 @@ pay "$PAY/v1/payouts?limit=50"
 
 ```json
 { "items": [ { "id": "po_…", "amount": 182340, "currency": "eur", "status": "paid", "type": "bank_account", "method": "standard", "description": "STRIPE PAYOUT", "arrivalDate": "2026-10-16T00:00:00.000Z", "createdAt": "2026-10-14T03:00:00.000Z", "syncedAt": "2026-10-14T10:00:00.000Z" } ],
-  "syncedAt": "2026-10-14T10:00:00.000Z", "nextCursor": "1760342400000~po_…" }
+  "syncedAt": "2026-10-14T10:00:00.000Z", "nextCursor": "eyJhdCI6MTc2MDM0MjQwMDAwMCwiaWQiOiJwb18i…" }
 ```
 
 `syncedAt` is null until the first sync; `payments_payouts_synced_seconds` on `/metrics` is the same fact for alerting (−1 before the first sync).

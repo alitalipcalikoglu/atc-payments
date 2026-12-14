@@ -102,6 +102,16 @@ export class FakeStripe {
     return this.event('charge.dispute.created', dp);
   }
 
+  /**
+   * The same `Stripe-Signature` header with its first `v1` value changed in its first hex digit.
+   * Always different from the input: replacing that digit with a fixed one (the old `v1=0`) was a
+   * no-op whenever the random signature already started with `0`, one run in sixteen.
+   * @param {string} header
+   */
+  static tamper(header) {
+    return header.replace(/v1=([0-9a-f])/, (_m, c) => `v1=${c === '0' ? '1' : '0'}`);
+  }
+
   /** A signed event delivery. @param {string} type @param {any} object @param {{ secret?: string, t?: number }} [o] */
   event(type, object, o = {}) {
     const body = JSON.stringify({ id: `evt_${randomBytes(12).toString('hex')}`, object: 'event', type, created: Math.floor(Date.now() / 1000), data: { object: structuredClone(object) } });

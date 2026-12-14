@@ -4,6 +4,7 @@ import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { PaymentError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
@@ -15,6 +16,40 @@ import { AuditMetrics } from '../audit-metrics.js';
 /** @typedef {import('fastify').FastifyInstance} FastifyInstance */
 /** @typedef {import('fastify').FastifyRequest} FastifyRequest */
 /** @typedef {import('fastify').FastifyReply} FastifyReply */
+
+/**
+ * Keyset positions behind the lists' opaque cursors (core `Cursor`): `{ at, id }` (sort time and id
+ * of the previous page's last row) for payments, customers, payouts, disputes and provider events,
+ * `{ seq }` for the ledger. A cursor of the wrong shape, or with an id of another list, is
+ * `400 INVALID_CURSOR`.
+ */
+class ListCursors {
+  static PAYMENT = /^pay_[0-9a-z]{6,12}[0-9a-f]{16}$/;
+  static CUSTOMER = /^cst_[0-9a-z]{6,12}[0-9a-f]{16}$/;
+  static PAYOUT = /^po_[A-Za-z0-9]{6,64}$/;
+  static DISPUTE = /^(dp|du)_[A-Za-z0-9]{6,64}$/;
+  static EVENT = /^[^\u0000-\u001f]{1,255}$/;
+
+  /**
+   * @param {string|undefined} raw
+   * @param {RegExp} idPattern
+   * @returns {{ at: number, id: string }|undefined}
+   */
+  static before(raw, idPattern) {
+    if (!raw) return undefined;
+    const check = /** @type {(c: Record<string, unknown>) => c is { at: number, id: string }} */ ((c) => Number.isSafeInteger(c.at) && typeof c.id === 'string' && idPattern.test(c.id));
+    const p = Cursor.decode(raw, check);
+    return { at: p.at, id: p.id };
+  }
+
+  /**
+   * @param {Record<string, unknown>} p
+   * @returns {p is { seq: number }}
+   */
+  static isSeq(p) {
+    return Number.isSafeInteger(p.seq) && /** @type {number} */ (p.seq) > 0;
+  }
+}
 
 /**
  * HTTP surface. `/v1/*` needs a bearer key: `read` lists payments, customers, refunds, the ledger,
@@ -138,14 +173,13 @@ export class PaymentsApi {
     api.get('/payments', { ...read, schema: { querystring: Schemas.listQuery } }, async (request) => {
       const q = /** @type {Record<string, string|undefined>} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const [at, id] = q.cursor ? q.cursor.split('~') : [];
+      const before = ListCursors.before(q.cursor, ListCursors.PAYMENT);
       const rows = s.store.payments({
         status: q.status, email: q.email, customerId: q.customer, currency: q.currency, minAmount: q.minAmount ? Number(q.minAmount) : undefined, maxAmount: q.maxAmount ? Number(q.maxAmount) : undefined,
         from: q.from ? Date.parse(q.from) : undefined, to: q.to ? Date.parse(q.to) : undefined, metaKey: q.metaKey, metaValue: q.metaValue,
-        before: q.cursor ? { at: Number(at), id } : undefined, limit: limit + 1 });
-      const page = rows.slice(0, limit);
-      const last = page.at(-1);
-      return { items: page.map(Views.payment), nextCursor: rows.length > limit && last ? `${last.created_at}~${last.id}` : null };
+        before, limit: limit + 1 });
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: last.created_at, id: last.id }));
+      return { items: items.map(Views.payment), nextCursor };
     });
 
     api.post('/payments/:id/anonymize', { config: { audit: AuditClient.route('atc-payments.payment.anonymize', target) }, ...write, schema: { params: Schemas.paymentParams } }, async (request) => {
@@ -196,19 +230,18 @@ export class PaymentsApi {
     api.get('/ledger', { ...read, schema: { querystring: Schemas.ledgerQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const rows = s.store.ledgerPage(q.cursor ? Number(q.cursor) : Number.MAX_SAFE_INTEGER, limit + 1);
-      const page = rows.slice(0, limit);
-      return { items: page.map(Views.ledger), balance: s.store.balance(), nextCursor: rows.length > limit ? String(page.at(-1)?.seq) : null };
+      const rows = s.store.ledgerPage(q.cursor ? Cursor.decode(q.cursor, ListCursors.isSeq).seq : Number.MAX_SAFE_INTEGER, limit + 1);
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ seq: last.seq }));
+      return { items: items.map(Views.ledger), balance: s.store.balance(), nextCursor };
     });
 
     api.get('/provider-events', { ...read, schema: { querystring: Schemas.eventsQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const at = q.cursor ? q.cursor.indexOf('~') : -1;
-      const rows = /** @type {any[]} */ (s.store.events(limit + 1, q.cursor ? [Number(q.cursor.slice(0, at)), q.cursor.slice(at + 1)] : undefined));
-      const page = rows.slice(0, limit);
-      const last = page[page.length - 1];
-      return { items: page.map(Views.event), nextCursor: rows.length > limit ? `${last.received_at}~${last.id}` : null };
+      const before = ListCursors.before(q.cursor, ListCursors.EVENT);
+      const rows = /** @type {any[]} */ (s.store.events(limit + 1, before ? [before.at, before.id] : undefined));
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: Number(last.received_at), id: String(last.id) }));
+      return { items: items.map(Views.event), nextCursor };
     });
 
     // ---- customers and saved payment methods
@@ -222,11 +255,9 @@ export class PaymentsApi {
     api.get('/customers', { ...read, schema: { querystring: Schemas.customersQuery } }, async (request) => {
       const q = /** @type {{ email?: string, limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const [at, id] = q.cursor ? q.cursor.split('~') : [];
-      const rows = s.store.customers({ email: q.email, before: q.cursor ? { at: Number(at), id } : undefined, limit: limit + 1 });
-      const page = rows.slice(0, limit);
-      const last = page.at(-1);
-      return { items: page.map(Views.customer), nextCursor: rows.length > limit && last ? `${last.created_at}~${last.id}` : null };
+      const rows = s.store.customers({ email: q.email, before: ListCursors.before(q.cursor, ListCursors.CUSTOMER), limit: limit + 1 });
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: last.created_at, id: last.id }));
+      return { items: items.map(Views.customer), nextCursor };
     });
     api.get('/customers/:id', { ...read, schema: { params: Schemas.customerParams } }, async (request) => ({ customer: Views.customer(s.customer(cid(request))) }));
     api.post('/customers/:id/setup-intents', { config: { audit: AuditClient.route('atc-payments.setupIntent.create', customerTarget, (_r, b) => ({ setupIntent: b?.setupIntent?.id })) }, ...write, schema: { params: Schemas.customerParams } }, async (request, reply) => {
@@ -248,11 +279,9 @@ export class PaymentsApi {
     api.get('/payouts', { ...read, schema: { querystring: Schemas.payoutsQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const [at, id] = q.cursor ? q.cursor.split('~') : [];
-      const rows = s.store.payouts(limit + 1, q.cursor ? { at: Number(at), id } : undefined);
-      const page = rows.slice(0, limit);
-      const last = page.at(-1);
-      return { items: page.map(Views.payout), syncedAt: Views.iso(s.payoutsSyncedAt()), nextCursor: rows.length > limit && last ? `${last.provider_created}~${last.id}` : null };
+      const rows = s.store.payouts(limit + 1, ListCursors.before(q.cursor, ListCursors.PAYOUT));
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: last.provider_created, id: last.id }));
+      return { items: items.map(Views.payout), syncedAt: Views.iso(s.payoutsSyncedAt()), nextCursor };
     });
     api.get('/balance', read, async () => s.balance());
 
@@ -262,11 +291,9 @@ export class PaymentsApi {
     api.get('/disputes', { ...read, schema: { querystring: Schemas.disputesQuery } }, async (request) => {
       const q = /** @type {Record<string, string|undefined>} */ (request.query);
       const limit = q.limit ? Number(q.limit) : 50;
-      const [at, id] = q.cursor ? q.cursor.split('~') : [];
-      const rows = s.store.disputes({ status: q.status, open: q.open === 'true', paymentId: q.payment, before: q.cursor ? { at: Number(at), id } : undefined, limit: limit + 1 });
-      const page = rows.slice(0, limit);
-      const last = page.at(-1);
-      return { items: page.map(dispute), nextCursor: rows.length > limit && last ? `${last.created_at}~${last.id}` : null };
+      const rows = s.store.disputes({ status: q.status, open: q.open === 'true', paymentId: q.payment, before: ListCursors.before(q.cursor, ListCursors.DISPUTE), limit: limit + 1 });
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ at: last.created_at, id: last.id }));
+      return { items: items.map(dispute), nextCursor };
     });
     api.get('/disputes/:id', { ...read, schema: { params: Schemas.disputeParams } }, async (request) => ({ dispute: dispute(s.dispute(did(request))) }));
     api.post('/disputes/:id/evidence', {
