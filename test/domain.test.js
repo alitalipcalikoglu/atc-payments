@@ -45,8 +45,8 @@ test('create: transient provider errors release the key; a retry reuses the prov
   assert.equal(ok.body.payment.status, 'pending');
   assert.deepEqual(fake.requests.slice(-2).map((r) => r.idempotencyKey), ['atc-payments:shop:retry-me-please', 'atc-payments:shop:retry-me-please']);
   // The service crashed after Stripe answered: the same provider key returns the same intent and payment.
-  const a = await t.service.create({ amount: 700, currency: 'eur' }, 'shop', 'atc-payments:shop:lost-response');
-  const b = await t.service.create({ amount: 700, currency: 'eur' }, 'shop', 'atc-payments:shop:lost-response');
+  const a = await t.service.create({ amount: 700, currency: 'eur' }, 'shop', { key: 'atc-payments:shop:lost-response', hash: 'h' });
+  const b = await t.service.create({ amount: 700, currency: 'eur' }, 'shop', { key: 'atc-payments:shop:lost-response', hash: 'h' });
   assert.equal(a.payment.id, b.payment.id);
   const declined = await create(t, 'declined-card', { amount: 402, currency: 'eur' }).catch((e) => e);
   assert.deepEqual([declined.code, declined.statusCode], ['PROVIDER_DECLINED', 402]);
@@ -114,9 +114,9 @@ test('refunds: only after success, partial then rest, never above what is left, 
   const second = /** @type {any} */ ((await create(t, 'refund-flow-02', { amount: 2000, currency: 'eur' })).body).payment;
   const s2 = fake.transition(second.provider_id, 'succeeded');
   t.service.webhook(s2.body, s2.signature);
-  const slow = await t.service.refund(second.id, { amount: 1234 }, 'shop', 'atc-payments:shop:slow-refund');
+  const slow = await t.service.refund(second.id, { amount: 1234 }, 'shop', { key: 'atc-payments:shop:slow-refund', hash: 'h' });
   assert.deepEqual([slow.refund.status, t.service.get(second.id).status], ['pending', 'succeeded']);
-  await assert.rejects(t.service.refund(second.id, { amount: 767 }, 'shop', 'atc-payments:shop:x1'), code('AMOUNT_EXCEEDS_REMAINING'));
+  await assert.rejects(t.service.refund(second.id, { amount: 767 }, 'shop', { key: 'atc-payments:shop:x1', hash: 'h' }), code('AMOUNT_EXCEEDS_REMAINING'));
   const settled = fake.refundTo(slow.refund.provider_id, 'succeeded');
   assert.equal(t.service.webhook(settled.body, settled.signature).outcome, 'applied');
   assert.deepEqual([t.store.refund(slow.refund.id)?.status, t.service.get(second.id).amount_refunded], ['succeeded', 1234]);
@@ -136,7 +136,7 @@ test('cancel and sync; provider disabled; webhooks disabled', async () => {
   assert.deepEqual([synced.changed, synced.payment.status], [true, 'succeeded']);
   await assert.rejects(t.service.cancel(p2.id), code('INVALID_STATE'));
   const off = testService(null);
-  await assert.rejects(off.service.create({ amount: 100, currency: 'eur' }, 'shop', 'k'), code('PROVIDER_DISABLED'));
+  await assert.rejects(off.service.create({ amount: 100, currency: 'eur' }, 'shop', { key: 'k', hash: 'h' }), code('PROVIDER_DISABLED'));
   assert.throws(() => off.service.webhook('{}', 't=1,v1=x'), code('WEBHOOK_DISABLED'));
   assert.deepEqual([off.service.stats().provider, off.service.stats().webhooks], ['disabled', 'disabled']);
 });

@@ -160,8 +160,8 @@ export class PaymentsApi {
     api.post('/payments', { config: { audit: AuditClient.route('atc-payments.payment.create', (_r, b) => (b?.payment?.id ? { type: 'payment', id: b.payment.id } : null), (_r, b) => (b?.payment ? { amount: b.payment.amount, currency: b.payment.currency } : undefined)) }, ...write, schema: { body: Schemas.create } }, async (request, reply) => {
       const body = /** @type {any} */ (request.body);
       // The client secret is never written to the replay store: a replay fetches it from Stripe again.
-      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, 'create'), body, async (providerKey) => {
-        const r = await s.create(body, request.apiKey.id, providerKey);
+      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, 'create'), body, async (key) => {
+        const r = await s.create(body, request.apiKey.id, key);
         const payment = Views.payment(r.payment);
         return { status: 201, body: { payment, clientSecret: r.clientSecret }, stored: { payment } };
       });
@@ -204,8 +204,8 @@ export class PaymentsApi {
     api.post('/payments/:id/capture', { config: { audit: AuditClient.route('atc-payments.payment.capture', target, (r, b) => ({ amount: /** @type {any} */ (r.body)?.amount, captured: b?.payment?.amountCaptured, status: b?.payment?.status })) }, ...write, schema: { params: Schemas.paymentParams, body: Schemas.capture } }, async (request, reply) => {
       const body = /** @type {{ amount?: number }} */ (request.body ?? {});
       const id = pid(request);
-      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, `capture:${id}`), body, async (providerKey) => {
-        await s.capture(id, body, providerKey);
+      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, `capture:${id}`), body, async (key) => {
+        await s.capture(id, body, key);
         return { status: 200, body: detail(id) };
       });
       return send(reply, out);
@@ -219,8 +219,8 @@ export class PaymentsApi {
     api.post('/payments/:id/refunds', { config: { audit: AuditClient.route('atc-payments.refund.create', (_r, b) => (b?.refund?.id ? { type: 'refund', id: b.refund.id } : null), (r, b) => ({ payment: pid(r), amount: b?.refund?.amount, status: b?.refund?.status })) }, ...write, schema: { params: Schemas.paymentParams, body: Schemas.refund } }, async (request, reply) => {
       const body = /** @type {any} */ (request.body ?? {});
       const id = pid(request);
-      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, `refund:${id}`), body, async (providerKey) => {
-        const r = await s.refund(id, body, request.apiKey.id, providerKey);
+      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, `refund:${id}`), body, async (key) => {
+        const r = await s.refund(id, body, request.apiKey.id, key);
         return { status: 201, body: { refund: Views.refund(r.refund), payment: Views.payment(r.payment) } };
       });
       return send(reply, out);
@@ -258,7 +258,7 @@ export class PaymentsApi {
     const customerTarget = (/** @type {FastifyRequest} */ r) => ({ type: 'customer', id: cid(r) });
     api.post('/customers', { config: { audit: AuditClient.route('atc-payments.customer.create', (_r, b) => (b?.customer?.id ? { type: 'customer', id: b.customer.id } : null)) }, ...write, schema: { body: Schemas.customer } }, async (request, reply) => {
       const body = /** @type {any} */ (request.body ?? {});
-      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, 'customer'), body, async (providerKey) => ({ status: 201, body: { customer: Views.customer(await s.createCustomer(body, request.apiKey.id, providerKey)) } }));
+      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, 'customer'), body, async (key) => ({ status: 201, body: { customer: Views.customer(await s.createCustomer(body, request.apiKey.id, key)) } }));
       return send(reply, out);
     });
     api.get('/customers', { ...read, schema: { querystring: Schemas.customersQuery } }, async (request) => {
@@ -276,8 +276,8 @@ export class PaymentsApi {
     api.post('/customers/:id/setup-intents', { config: { audit: AuditClient.route('atc-payments.setup_intent.create', customerTarget, (_r, b) => ({ setupIntent: b?.setupIntent?.id })) }, ...write, schema: { params: Schemas.customerParams } }, async (request, reply) => {
       const id = cid(request);
       // Like the payment client secret: answered live, never kept in the replay store.
-      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, `setup:${id}`), {}, async (providerKey) => {
-        const r = await s.createSetupIntent(id, providerKey);
+      const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, `setup:${id}`), {}, async (key) => {
+        const r = await s.createSetupIntent(id, request.apiKey.id, key);
         return { status: 201, body: r, stored: { setupIntent: r.setupIntent } };
       });
       return send(reply, out);

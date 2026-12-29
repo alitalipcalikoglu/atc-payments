@@ -235,5 +235,25 @@ export class Database extends CoreDatabase {
       alerted_at       INTEGER
     );
     `,
+    `
+    -- One row per request that makes an object at Stripe, under the id derived from its idempotency key,
+    -- written before Stripe is called. It says who may repeat the request (hash of caller, scope and
+    -- body) and that its outcome may be unknown, so it is kept as long as the object; NULL hash = nobody
+    -- may (the object was anonymized, or the row is older than the hash).
+    CREATE TABLE provider_requests (
+      id            TEXT PRIMARY KEY,
+      kind          TEXT NOT NULL CHECK (kind IN ('payment', 'customer', 'refund', 'setup')),
+      request_hash  TEXT,
+      amount        INTEGER,
+      created_by    TEXT NOT NULL,
+      first_sent_at INTEGER NOT NULL,
+      last_sent_at  INTEGER NOT NULL
+    );
+    INSERT INTO provider_requests (id, kind, request_hash, amount, created_by, first_sent_at, last_sent_at)
+      SELECT id, 'refund', NULL, amount, created_by, created_at, created_at FROM refund_attempts;
+    DROP TABLE refund_attempts;
+    CREATE INDEX provider_requests_setup ON provider_requests (last_sent_at) WHERE kind = 'setup';
+    CREATE INDEX orphan_intents_payment ON orphan_intents (payment_id);
+    `,
   ];
 }

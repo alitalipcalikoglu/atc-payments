@@ -13,10 +13,11 @@ stays ready). `atc-webhook-out` (optional, events through a transactional outbox
 ## Persistence
 SQLite at `DB_PATH` (`./data/payments.db`; Docker `/data/payments.db`), WAL. Tables: `payments`,
 `refunds`, `ledger` (append-only: update and delete triggers abort; `UNIQUE(kind, ref)`; kinds `charge`, `refund`, `refund_reversal`, `dispute`, `dispute_reversal`),
-`disputes`, `customers`, `payouts`, `meta`, `refund_attempts` (what a refund was first asked with, kept `IDEMPOTENCY_TTL_HOURS`),
+`disputes`, `customers`, `payouts`, `meta`, `provider_requests` (one row per payment, customer, refund and setup intent asked for, written before
+Stripe is called: hash of caller and body, first and last sending; kept with the object, setup intents 48 h),
 `orphan_intents` (Stripe intents with money and no payment here, kept `EVENT_RETENTION_DAYS` after the last sighting),
 `audit_outbox` (events for the audit service, written before delivery; sent rows purged after `EVENT_RETENTION_DAYS`), `idempotency` (kept `IDEMPOTENCY_TTL_HOURS`), `provider_events` (each webhook event id once; kept
-`EVENT_RETENTION_DAYS`), `outbox` (delivered and dead rows kept `EVENT_RETENTION_DAYS`). 5 migrations by `user_version` (v1 base schema: payments, refunds, ledger, idempotency, provider events, outbox, audit outbox; v2 disputes; v3 the ledger rebuild for dispute kinds; v4 manual capture, refund reversal, customers, payouts, alert state; v5 outbox order per payment and dead events, dispute event time, anonymization times, refund attempts, orphaned intents), snapshot before upgrading.
+`EVENT_RETENTION_DAYS`), `outbox` (delivered and dead rows kept `EVENT_RETENTION_DAYS`). 6 migrations by `user_version` (v1 base schema: payments, refunds, ledger, idempotency, provider events, outbox, audit outbox; v2 disputes; v3 the ledger rebuild for dispute kinds; v4 manual capture, refund reversal, customers, payouts, alert state; v5 outbox order per payment and dead events, dispute event time, anonymization times, refund attempts, orphaned intents; v6 `provider_requests` in place of refund attempts), snapshot before upgrading.
 
 ## Health / readiness
 `/health` no I/O. `/ready` database ping cached 10 s; the 200 body names provider, webhook and
@@ -30,7 +31,8 @@ spent, `audit.close()` makes one last request per pending batch, the database cl
 is lost when the drain runs out: the rows stay in `audit_outbox` for the next start. The force-exit
 budget is derived, not fixed: `Config.forceExitMs` = reconciliation budget (25 000; a hard limit for
 all Stripe calls of a reconciliation, a sync or a customer anonymization together) + 2 × `STRIPE_TIMEOUT_MS`
-(a create or a refund retry makes two or three calls of its own) +
+(a create or a refund has this whole sum
+for its calls) +
 `WEBHOOK_OUT_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 margin = 85 000 ms by default; PM2 `kill_timeout` is
 90 000 ms and must stay above it (`test/shutdown.test.js` checks the default). An unhandled rejection
 runs the same steps and exits 1. Idempotency keys left in progress by a crash are released on the
@@ -54,7 +56,10 @@ its own payment only. Past the last attempt an event is dead: `GET /v1/outbox/de
 
 ## Idempotency
 Creates, captures and refunds require `Idempotency-Key`; payment, customer and refund ids are derived from
-it, so a retry sends Stripe identical parameters and a key names one object for good; deterministic outcomes are stored (without the client
+it, so a retry sends Stripe identical parameters and a key names one object for good,
+for the caller and body that used it first. After 23 h (Stripe keeps a key 24 h) a create whose outcome is unknown
+is looked up in Stripe's list of intents and refused with `502` while that is not conclusive; every refund is looked
+up before it is made; deterministic outcomes are stored (without the client
 secret, which a replay fetches from Stripe again) and replayed,
 another body with the same key, or the same key from another caller behind the API key (`X-Actor`,
 `X-Access-Token`), answers 409. Webhook events by id; ledger entries by provider id;

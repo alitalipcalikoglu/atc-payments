@@ -80,7 +80,7 @@ test('refund of all that is left: the retry asks for the first amount, also when
 
   const other = await paid('rest-target-2');
   const url2 = `/v1/payments/${other.id}/refunds`;
-  fake.failNext = { count: 1, status: 503 };
+  fake.failNext = { count: 1, status: 503, method: 'POST' };
   assert.equal((await post(url2, 'rest-after-partial')).statusCode, 502, 'nothing was refunded');
   assert.equal((await post(url2, 'partial-between', { amount: 400 })).statusCode, 201);
   const refused = await post(url2, 'rest-after-partial');

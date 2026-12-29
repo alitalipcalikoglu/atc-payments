@@ -11,6 +11,7 @@ import { PaymentState } from './payment-state.js';
 /** @typedef {import('../types.js').RefundStatus} RefundStatus */
 /** @typedef {import('../types.js').CustomerRow} CustomerRow */
 /** @typedef {{ status: number, body: unknown, replayed: boolean }} IdempotentResult */
+/** A request that makes something at Stripe: its idempotency key there, and the hash of who asked for what. @typedef {{ key: string, hash: string }} RequestKey */
 /** @typedef {{ id: string, type: string, brand: string|null, last4: string|null, expMonth: number|null, expYear: number|null, createdAt: number|null }} PaymentMethod */
 
 /**
@@ -37,6 +38,8 @@ export class PaymentService {
   static RECONCILE_MAX_FAILURES = 3;
   /** An intent without a payment row this young may still be in the middle of its create. */
   static ORPHAN_GRACE_MS = 300_000;
+  /** Stripe keeps an idempotency key for at least 24 hours; this long after its first use a repeat is still certain to be recognised. */
+  static STRIPE_KEY_MS = 23 * 3_600_000;
   static PAYMENT_ID = /^pay_[0-9a-z]{6,12}[0-9a-f]{16}$/;
   static REFUND_ID = /^rf_[0-9a-z]{6,12}[0-9a-f]{16}$/;
   /** Dispute statuses Stripe never leaves. */
@@ -84,7 +87,7 @@ export class PaymentService {
    * refusal) are stored and replayed; transient failures release the key so the client can retry. A
    * mismatch found while running (the key already names another object) is never stored either.
    * @param {string} keyId @param {string|undefined} idemKey @param {string} scope @param {unknown} body
-   * @param {(providerKey: string) => Promise<{ status: number, body: unknown, stored?: unknown }>} fn  `stored` is what the replay store keeps when the live answer carries a secret.
+   * @param {(request: RequestKey) => Promise<{ status: number, body: unknown, stored?: unknown }>} fn  `stored` is what the replay store keeps when the live answer carries a secret.
    * @returns {Promise<IdempotentResult>}
    */
   async idempotent(keyId, idemKey, scope, body, fn) {
@@ -99,7 +102,7 @@ export class PaymentService {
     }
     this.store.idemStart(keyId, idemKey, scope, hash, this.now());
     try {
-      const { stored, ...out } = await fn(PaymentService.providerKey(keyId, idemKey));
+      const { stored, ...out } = await fn({ key: PaymentService.providerKey(keyId, idemKey), hash });
       this.store.idemDone(keyId, idemKey, out.status, stored === undefined ? out.body : stored);
       return { ...out, replayed: false };
     } catch (err) {
@@ -119,7 +122,7 @@ export class PaymentService {
    * `<prefix>_` + 28 hex characters, always the same for the same seed. Seeded with the provider key,
    * a retry names the same object, which Stripe requires for a reused idempotency key; seeded with a
    * provider id for objects made at Stripe.
-   * @param {'pay'|'cst'|'rf'} prefix @param {string} seed
+   * @param {'pay'|'cst'|'rf'|'set'} prefix @param {string} seed
    */
   static deriveId(prefix, seed) {
     return `${prefix}_${createHash('sha256').update(`${prefix}:${seed}`).digest('hex').slice(0, 28)}`;
@@ -127,45 +130,106 @@ export class PaymentService {
 
   /** @param {string} what @returns {PaymentError} */
   static #mismatch(what) {
-    return new PaymentError('IDEMPOTENCY_MISMATCH', `this Idempotency-Key already names ${what} with other parameters`);
+    return new PaymentError('IDEMPOTENCY_MISMATCH', `this Idempotency-Key already names ${what}, asked for by another caller or with other parameters`);
+  }
+
+  /** Only the caller who asked, with the same body, gets the answer to a request again. @param {import('../types.js').ProviderRequestRow|undefined} earlier @param {string} hash @param {string} what */
+  static #sameRequest(earlier, hash, what) {
+    if (earlier?.request_hash !== hash) throw PaymentService.#mismatch(what);
+  }
+
+  /** Stripe for one request: all its calls together end within what the shutdown budget allows for (`Config.forceExitMs`). */
+  #bounded() {
+    return this.#provider().within(PaymentService.RECONCILE_BUDGET_MS + 2 * this.config.stripe.timeoutMs);
+  }
+
+  /**
+   * Send a request that makes an object at Stripe, noted first: whatever happens to the answer, a
+   * later retry knows that there may be one. A refusal says there is none, so the note goes.
+   * @template T
+   * @param {Parameters<PaymentStore['requestSent']>[0]} r @param {() => Promise<T>} fn @param {boolean} [restart]
+   * @returns {Promise<T>}
+   */
+  async #send(r, fn, restart = false) {
+    this.store.requestSent(r, this.now(), restart);
+    try {
+      return await this.#call(fn);
+    } catch (err) {
+      if (err instanceof PaymentError && err.statusCode < 500 && err.code !== 'IDEMPOTENCY_MISMATCH') this.store.requestDrop(r.id);
+      throw err;
+    }
+  }
+
+  /**
+   * The intent an earlier create may have made, once Stripe can no longer be trusted to recognise its
+   * key. Read from the list of intents around the time it was sent, which is complete at once (Stripe's
+   * search is not). Null only when there certainly is none; otherwise it throws, and nothing is charged.
+   * @param {string} id @param {import('../types.js').ProviderRequestRow} earlier @param {import('../net/stripe-client.js').StripeClient} stripe
+   */
+  async #findIntent(id, earlier, stripe) {
+    const from = earlier.first_sent_at - PaymentService.ORPHAN_GRACE_MS;
+    const to = earlier.last_sent_at + this.config.stripe.timeoutMs + PaymentService.ORPHAN_GRACE_MS;
+    const listing = stripe.within(PaymentService.RECONCILE_BUDGET_MS);
+    /** @type {any} */
+    let found = null;
+    let complete = false;
+    for (let page = 0, after = ''; page < PaymentService.RECONCILE_PAGES && !complete; page++) {
+      const r = await this.#call(() => listing.listPaymentIntents({ from, to, after }));
+      for (const pi of r.items) if (pi.metadata?.atc_payment_id === id && (!found || PaymentStore.MONEY_INTENT.includes(String(pi.status)))) found = pi;
+      complete = !r.more;
+      after = String(r.items.at(-1)?.id ?? '');
+    }
+    if (found) return found;
+    if (!complete || this.now() < to) throw new PaymentError('PROVIDER_ERROR', 'it is not certain yet whether an earlier request with this Idempotency-Key was carried out; nothing was charged now, retry in a few minutes');
+    return null;
   }
 
   /**
    * An Idempotency-Key names one payment for good: with its row already here (the answer was lost, or
-   * the stored one has expired) the same request answers that payment again.
+   * the stored one has expired) the same request of the same caller answers that payment again. With
+   * only the note of an earlier request, Stripe is asked again under the same key while it is sure to
+   * remember it, and later only after its list shows that no intent was made.
    *
    * `customerId` + `paymentMethodId` charge a saved method off-session (the answer is final, no
    * client secret to confirm); `capture: 'manual'` authorises only, see {@link capture}.
    * @param {{ amount: number, currency: string, description?: string, customerEmail?: string, metadata?: Record<string, string>, customerId?: string, paymentMethodId?: string, capture?: 'automatic'|'manual' }} input
-   * @param {string} by @param {string} providerKey
+   * @param {string} by @param {RequestKey} request
    */
-  async create(input, by, providerKey) {
-    const stripe = this.#provider();
+  async create(input, by, request) {
+    const stripe = this.#bounded();
     const currency = input.currency.toLowerCase();
     const captureMethod = input.capture ?? 'automatic';
-    const id = PaymentService.deriveId('pay', providerKey);
+    const id = PaymentService.deriveId('pay', request.key);
     const made = this.store.payment(id);
+    const earlier = this.store.request(id);
+    const seenAt = this.store.orphanOf(id)?.provider_id ?? null;
+    if (made || earlier || seenAt) PaymentService.#sameRequest(earlier, request.hash, `payment ${id}`);
     if (made) {
-      const same = made.amount === input.amount && made.currency === currency && made.capture_method === captureMethod && made.customer_id === (input.customerId ?? null)
-        // An adopted row knows the method Stripe used, not whether the caller named it.
-        && (made.created_by === 'stripe' || made.payment_method_id === (input.paymentMethodId ?? null));
-      if (!same) throw PaymentService.#mismatch(`payment ${id}`);
       const current = await this.#call(() => stripe.retrievePaymentIntent(made.provider_id));
       return { payment: this.#applyIntent(this.get(id), current, null).payment, clientSecret: String(current.client_secret ?? '') };
     }
-    const { maxAmount, currencies } = this.config.limits;
-    if (!currencies.includes(currency)) throw new PaymentError('INVALID_ARGUMENT', `currency must be one of ${currencies.join(', ')}`);
-    const minAmount = this.minAmount(currency);
-    if (input.amount < minAmount || input.amount > maxAmount) throw new PaymentError('INVALID_ARGUMENT', `amount must be between ${minAmount} and ${maxAmount} (minor units of ${currency})`);
     const metadata = PaymentService.#metadata(input.metadata ?? {});
-    if (input.paymentMethodId && !input.customerId) throw new PaymentError('INVALID_ARGUMENT', 'paymentMethodId needs customerId: a saved method belongs to a customer');
     const customer = input.customerId ? this.customer(input.customerId) : null;
-    if (customer?.anonymized_at) throw new PaymentError('INVALID_STATE', `customer ${customer.id} was anonymized and cannot be charged`);
-    if (customer && input.paymentMethodId) await this.#methodOf(customer, input.paymentMethodId);
-    let intent = await this.#call(() => stripe.createPaymentIntent({
-      amount: input.amount, currency, description: input.description, receiptEmail: input.customerEmail ?? customer?.email ?? null, metadata: { ...metadata, atc_payment_id: id },
-      customer: customer?.provider_id ?? null, paymentMethod: input.paymentMethodId ?? null, captureMethod,
-    }, providerKey));
+    /** @type {any} */
+    let intent = null;
+    let restart = false;
+    if (earlier) {
+      // Checked when it was first sent; what it made then stands, whatever has changed here since.
+      if (seenAt) intent = await this.#call(() => stripe.retrievePaymentIntent(seenAt));
+      else if (customer?.anonymized_at || this.now() - earlier.first_sent_at >= PaymentService.STRIPE_KEY_MS) {
+        intent = await this.#findIntent(id, earlier, stripe);
+        restart = !intent;
+      }
+    }
+    if (!intent) {
+      if (customer?.anonymized_at) throw new PaymentError('INVALID_STATE', `customer ${customer.id} was anonymized and cannot be charged`);
+      if (!earlier || restart) await this.#checkNew(input, currency, customer, stripe);
+      const email = input.customerEmail ?? customer?.email ?? null;
+      intent = await this.#send({ id, kind: 'payment', hash: request.hash, by }, () => stripe.createPaymentIntent({
+        amount: input.amount, currency, description: input.description, receiptEmail: email, metadata: { ...metadata, atc_payment_id: id },
+        customer: customer?.provider_id ?? null, paymentMethod: input.paymentMethodId ?? null, captureMethod,
+      }, request.key), restart);
+    }
     // Webhooks that came before this row could not be applied and will not come again: when there were
     // any (or this answer is a replay of a lost one), the intent as it is now decides, not the snapshot.
     for (let seen = 0, orphan; (orphan = this.store.orphan(String(intent.id))) && orphan.sightings > seen;) {
@@ -176,11 +240,13 @@ export class PaymentService {
     const known = this.store.byProvider(String(intent.id));
     if (known) return { payment: known, clientSecret: String(intent.client_secret ?? '') };
     const now = this.now();
+    // Read again: the customer may have been anonymized while Stripe was asked.
+    const gone = customer !== null && Boolean(this.customer(customer.id).anonymized_at);
     /** @type {PaymentRow} */
     const p = {
-      id: this.store.payment(id) ? PaymentService.deriveId('pay', String(intent.id)) : id, provider_id: String(intent.id), status: 'pending', provider_status: String(intent.status ?? ''),
-      amount: input.amount, currency, amount_refunded: 0, description: input.description ?? '', customer_email: input.customerEmail ?? customer?.email ?? null,
-      metadata: JSON.stringify(metadata), last_error: null, capture_method: captureMethod, amount_captured: null, customer_id: customer?.id ?? null, payment_method_id: input.paymentMethodId ?? null,
+      id, provider_id: String(intent.id), status: 'pending', provider_status: String(intent.status ?? ''),
+      amount: input.amount, currency, amount_refunded: 0, description: gone ? '' : input.description ?? '', customer_email: gone ? null : input.customerEmail ?? customer?.email ?? null,
+      metadata: gone ? '{}' : JSON.stringify(metadata), last_error: null, capture_method: captureMethod, amount_captured: null, customer_id: customer?.id ?? null, payment_method_id: input.paymentMethodId ?? null,
       created_by: by, created_at: now, updated_at: now,
     };
     this.store.tx(() => {
@@ -189,7 +255,20 @@ export class PaymentService {
       this.#queue('payment.created', this.#event(p), now, p.id);
     });
     const after = this.#applyIntent(this.get(p.id), intent, null).payment;
-    return { payment: after, clientSecret: String(intent.client_secret ?? '') };
+    return { payment: gone ? await this.anonymize(p.id, by, stripe) : after, clientSecret: String(intent.client_secret ?? '') };
+  }
+
+  /**
+   * Whether a payment may be asked for at all: currency, amount, and a saved method that belongs to its customer.
+   * @param {{ amount: number, customerId?: string, paymentMethodId?: string }} input @param {string} currency @param {CustomerRow|null} customer @param {import('../net/stripe-client.js').StripeClient} stripe
+   */
+  async #checkNew(input, currency, customer, stripe) {
+    const { maxAmount, currencies } = this.config.limits;
+    if (!currencies.includes(currency)) throw new PaymentError('INVALID_ARGUMENT', `currency must be one of ${currencies.join(', ')}`);
+    const minAmount = this.minAmount(currency);
+    if (input.amount < minAmount || input.amount > maxAmount) throw new PaymentError('INVALID_ARGUMENT', `amount must be between ${minAmount} and ${maxAmount} (minor units of ${currency})`);
+    if (input.paymentMethodId && !customer) throw new PaymentError('INVALID_ARGUMENT', 'paymentMethodId needs customerId: a saved method belongs to a customer');
+    if (customer && input.paymentMethodId) await this.#methodOf(customer, input.paymentMethodId, stripe);
   }
 
   /** The smallest amount accepted for a currency: `MIN_AMOUNT` or Stripe's own minimum, whichever is higher. @param {string} currency */
@@ -203,15 +282,15 @@ export class PaymentService {
    * within seven days (`payment_intent.canceled`, reason `automatic`). A retry whose first answer was
    * lost finds the payment already succeeded: Stripe replays the capture for the same key and refuses
    * another one (`INVALID_STATE`).
-   * @param {string} id @param {{ amount?: number }} input @param {string} providerKey
+   * @param {string} id @param {{ amount?: number }} input @param {RequestKey} request
    */
-  async capture(id, input, providerKey) {
+  async capture(id, input, request) {
     const p = this.get(id);
     const maybeRetry = p.capture_method === 'manual' && PaymentState.paid(p.status);
     if (!PaymentState.capturable(p.status) && !maybeRetry) throw new PaymentError('INVALID_STATE', `a ${p.status} payment cannot be captured`);
     if (input.amount !== undefined && (input.amount <= 0 || input.amount > p.amount)) throw new PaymentError('INVALID_ARGUMENT', `amount must be between 1 and ${p.amount} (the authorised amount)`);
     const stripe = this.#provider();
-    const intent = await this.#call(() => stripe.capturePaymentIntent(p.provider_id, input.amount, providerKey));
+    const intent = await this.#call(() => stripe.capturePaymentIntent(p.provider_id, input.amount, request.key));
     return this.#applyIntent(this.get(id), intent, null).payment;
   }
 
@@ -279,16 +358,25 @@ export class PaymentService {
    * Remove the person from a payment: customer e-mail, description and metadata are cleared here and
    * at Stripe (receipt e-mail, description, metadata keys), and so are the local copies: dispute
    * evidence, stored idempotency answers, queued and delivered outbox events. Amounts, status and the
-   * ledger stay; evidence already sent to Stripe stays there. The provider is called first, so a
-   * failure leaves everything as it was. Irreversible.
+   * ledger stay; evidence already sent to Stripe stays there. The metadata keys are those Stripe has,
+   * not only those known here. The provider is called first, so a failure leaves everything as it was.
+   * Irreversible.
    * @param {string} id @param {string} by @param {import('../net/stripe-client.js').StripeClient} [stripe]
    */
   async anonymize(id, by, stripe = this.#provider()) {
     const p = this.get(id);
-    await this.#call(() => stripe.clearPersonalData(p.provider_id, Object.keys(JSON.parse(p.metadata))));
+    await this.#clearIntent(await this.#call(() => stripe.retrievePaymentIntent(p.provider_id)), stripe);
     this.store.tx(() => { this.store.anonymize(p.id, this.now()); });
     this.audit?.record({ action: 'atc-payments.payment.anonymize', actor: { type: 'apikey', id: by }, target: { type: 'payment', id: p.id } });
     return this.get(id);
+  }
+
+  /** The metadata keys a caller put on an intent, not the ones of this service. @param {any} intent */
+  static #callerKeys(intent) { return Object.keys(intent.metadata ?? {}).filter((k) => !k.startsWith('atc_')); }
+
+  /** Clear the person from an intent at Stripe. @param {any} intent @param {import('../net/stripe-client.js').StripeClient} stripe */
+  #clearIntent(intent, stripe) {
+    return this.#call(() => stripe.clearPersonalData(String(intent.id), PaymentService.#callerKeys(intent)));
   }
 
   /**
@@ -429,11 +517,13 @@ export class PaymentService {
     const named = String(intent.metadata?.atc_payment_id ?? '');
     const now = this.now();
     const customer = intent.customer ? this.store.customerByProvider(String(intent.customer)) : undefined;
+    // What Stripe still has of an anonymized customer must not come back here.
+    const gone = Boolean(customer?.anonymized_at);
     /** @type {PaymentRow} */
     const p = {
       id: PaymentService.PAYMENT_ID.test(named) && !this.store.payment(named) ? named : PaymentService.deriveId('pay', providerId), provider_id: providerId, status: 'pending', provider_status: String(intent.status ?? ''),
-      amount: Number(intent.amount), currency: String(intent.currency), amount_refunded: 0, description: String(intent.description ?? ''), customer_email: intent.receipt_email ? String(intent.receipt_email) : null,
-      metadata: JSON.stringify(Object.fromEntries(Object.entries(intent.metadata ?? {}).filter(([k]) => !k.startsWith('atc_')))), last_error: null, capture_method: intent.capture_method === 'manual' ? 'manual' : 'automatic', amount_captured: null,
+      amount: Number(intent.amount), currency: String(intent.currency), amount_refunded: 0, description: gone ? '' : String(intent.description ?? ''), customer_email: !gone && intent.receipt_email ? String(intent.receipt_email) : null,
+      metadata: JSON.stringify(gone ? {} : Object.fromEntries(PaymentService.#callerKeys(intent).map((k) => [k, intent.metadata[k]]))), last_error: null, capture_method: intent.capture_method === 'manual' ? 'manual' : 'automatic', amount_captured: null,
       customer_id: customer?.id ?? null, payment_method_id: customer && intent.payment_method ? String(intent.payment_method) : null, created_by: 'stripe', created_at: Number(intent.created) * 1000, updated_at: now,
     };
     this.store.tx(() => {
@@ -443,6 +533,7 @@ export class PaymentService {
       this.audit?.record({ action: 'atc-payments.payment.adopt', actor: { type: 'apikey', id: by }, target: { type: 'payment', id: p.id }, meta: { provider: providerId, amount: p.amount, currency: p.currency, status: p.provider_status } });
     });
     this.#applyIntent(p, intent, null);
+    if (gone) await this.anonymize(p.id, by, stripe);
     return (await this.sync(p.id, stripe)).payment;
   }
 
@@ -457,18 +548,17 @@ export class PaymentService {
 
   /**
    * A Stripe Customer to hold saved payment methods.
-   * @param {{ email?: string, name?: string, metadata?: Record<string, string> }} input @param {string} by @param {string} providerKey
+   * @param {{ email?: string, name?: string, metadata?: Record<string, string> }} input @param {string} by @param {RequestKey} request
    */
-  async createCustomer(input, by, providerKey) {
-    const stripe = this.#provider();
+  async createCustomer(input, by, request) {
+    const stripe = this.#bounded();
     const metadata = PaymentService.#metadata(input.metadata ?? {});
-    const id = PaymentService.deriveId('cst', providerKey);
+    const id = PaymentService.deriveId('cst', request.key);
     const made = this.store.customer(id);
-    if (made) {
-      if (!made.anonymized_at && (made.email !== (input.email ?? null) || made.name !== (input.name ?? null))) throw PaymentService.#mismatch(`customer ${id}`);
-      return made;
-    }
-    const cus = await this.#call(() => stripe.createCustomer({ email: input.email ?? null, name: input.name ?? null, metadata: { ...metadata, atc_customer_id: id } }, providerKey));
+    const earlier = this.store.request(id);
+    if (made || earlier) PaymentService.#sameRequest(earlier, request.hash, `customer ${id}`);
+    if (made) return made;
+    const cus = await this.#send({ id, kind: 'customer', hash: request.hash, by }, () => stripe.createCustomer({ email: input.email ?? null, name: input.name ?? null, metadata: { ...metadata, atc_customer_id: id } }, request.key));
     const known = this.store.customerByProvider(String(cus.id));
     if (known) return known;
     const now = this.now();
@@ -480,7 +570,8 @@ export class PaymentService {
 
   /**
    * Remove the person from a customer: e-mail, name and metadata here and at Stripe, the saved payment
-   * methods (detached) and every payment of the customer ({@link anonymize}). Bounded by
+   * methods (detached), every payment of the customer ({@link anonymize}) and the intents Stripe has of
+   * this service for it without a payment here. Bounded by
    * {@link RECONCILE_BUDGET_MS}: `remaining` payments are left for another call, which goes on where
    * this one stopped, as does a call after a provider failure. Irreversible; the customer can no
    * longer be charged.
@@ -501,19 +592,37 @@ export class PaymentService {
       await this.anonymize(pid, by, stripe);
       anonymized++;
     }
-    return { customer: this.customer(id), paymentMethodsDetached: methods.length, paymentsAnonymized: anonymized, remaining: left.length - anonymized };
+    let remaining = left.length - anonymized;
+    // Intents whose payment row was never written; what is still being created is cleared by create() itself.
+    for (let page = 0, after = ''; remaining === 0; page++) {
+      if (page >= PaymentService.RECONCILE_PAGES || this.now() - started >= PaymentService.RECONCILE_BUDGET_MS) { remaining = 1; break; }
+      const r = await this.#call(() => stripe.listPaymentIntents({ customer: c.provider_id, after }));
+      for (const pi of r.items) {
+        if (!PaymentService.#ours(pi) || this.store.byProvider(String(pi.id)) || !(pi.receipt_email || pi.description || PaymentService.#callerKeys(pi).length)) continue;
+        await this.#clearIntent(pi, stripe);
+        anonymized++;
+      }
+      if (!r.more) break;
+      after = String(r.items.at(-1).id);
+    }
+    return { customer: this.customer(id), paymentMethodsDetached: methods.length, paymentsAnonymized: anonymized, remaining };
   }
 
   /**
    * A SetupIntent the browser confirms (Stripe.js `confirmSetup`) to save a payment method on the customer
-   * for off-session charges. The client secret is answered once and never stored.
-   * @param {string} customerId @param {string} providerKey
+   * for off-session charges. The client secret is answered once and never stored, and only to the
+   * caller who asked first under this key: Stripe replays the same secret for a day.
+   * @param {string} customerId @param {string} by @param {RequestKey} request
    */
-  async createSetupIntent(customerId, providerKey) {
+  async createSetupIntent(customerId, by, request) {
     const c = this.customer(customerId);
     if (c.anonymized_at) throw new PaymentError('INVALID_STATE', `customer ${c.id} was anonymized and takes no payment methods`);
-    const stripe = this.#provider();
-    const si = await this.#call(() => stripe.createSetupIntent(c.provider_id, { atc_customer_id: c.id }, providerKey));
+    const id = PaymentService.deriveId('set', request.key);
+    const earlier = this.store.request(id);
+    if (earlier) PaymentService.#sameRequest(earlier, request.hash, 'a setup intent');
+    const stripe = this.#bounded();
+    const si = await this.#send({ id, kind: 'setup', hash: request.hash, by }, () => stripe.createSetupIntent(c.provider_id, { atc_customer_id: c.id }, request.key));
+    if (this.customer(customerId).anonymized_at) throw new PaymentError('INVALID_STATE', `customer ${c.id} was anonymized and takes no payment methods`);
     return { setupIntent: { id: String(si.id), status: String(si.status ?? ''), customerId: c.id }, clientSecret: String(si.client_secret ?? '') };
   }
 
@@ -533,9 +642,8 @@ export class PaymentService {
     return PaymentService.#method(pm);
   }
 
-  /** The provider's payment method, which must belong to the customer. @param {CustomerRow} c @param {string} pmId */
-  async #methodOf(c, pmId) {
-    const stripe = this.#provider();
+  /** The provider's payment method, which must belong to the customer. @param {CustomerRow} c @param {string} pmId @param {import('../net/stripe-client.js').StripeClient} [stripe] */
+  async #methodOf(c, pmId, stripe = this.#provider()) {
     let pm;
     try {
       pm = await this.#call(() => stripe.retrievePaymentMethod(pmId));
@@ -674,34 +782,46 @@ export class PaymentService {
   /**
    * Refund all that is left, or `amount` of it. The amount is written down before Stripe is asked, so
    * a retry under the same key repeats the first request even when "all that is left" has changed
-   * since, and a refund Stripe already made for it is found instead of made again.
-   * @param {string} id @param {{ amount?: number, reason?: string }} input @param {string} by @param {string} providerKey
+   * since. Stripe's refunds of the payment are always read first: a refund it already made under this
+   * id is answered, not made again, however long ago that was and whatever is known of it here.
+   * @param {string} id @param {{ amount?: number, reason?: string }} input @param {string} by @param {RequestKey} request
    * @returns {Promise<{ refund: RefundRow, payment: PaymentRow }>}
    */
-  async refund(id, input, by, providerKey) {
+  async refund(id, input, by, request) {
     const p = this.get(id);
-    const rid = PaymentService.deriveId('rf', providerKey);
+    const rid = PaymentService.deriveId('rf', request.key);
+    const earlier = this.store.request(rid);
+    if (earlier) PaymentService.#sameRequest(earlier, request.hash, `refund ${rid}`);
+    // Known from Stripe alone (after a restore): what it says must fit what is asked.
+    const fits = (/** @type {{ amount: number, reason: string|null }} */ r) => {
+      if (!earlier && ((input.amount !== undefined && input.amount !== r.amount) || (input.reason ?? null) !== r.reason)) throw PaymentService.#mismatch(`refund ${rid}`);
+    };
     const made = this.store.refund(rid);
-    const before = made ?? this.store.refundAttempt(rid);
-    if (before && (before.payment_id !== p.id || (input.amount !== undefined && input.amount !== before.amount) || (input.reason ?? null) !== before.reason)) throw PaymentService.#mismatch(`refund ${rid} of payment ${before.payment_id}`);
-    if (made) return { refund: made, payment: p };
-    // A retry was allowed the first time; now Stripe decides, with the amount asked then.
-    const amount = before ? before.amount : this.#refundAmount(p, input.amount);
+    if (made) {
+      if (made.payment_id !== p.id) throw PaymentService.#mismatch(`refund ${rid} of payment ${made.payment_id}`);
+      fits(made);
+      return { refund: made, payment: p };
+    }
     if (input.reason && !PaymentService.REFUND_REASONS.includes(input.reason)) throw new PaymentError('INVALID_ARGUMENT', `reason must be one of ${PaymentService.REFUND_REASONS.join(', ')}`);
-    const stripe = this.#provider();
-    if (!before) this.store.insertRefundAttempt({ id: rid, payment_id: p.id, amount, reason: input.reason ?? null, created_by: by, created_at: this.now() });
-    // Stripe forgets a key after a day; the refund itself still carries our id.
-    const earlier = before ? (await this.#call(() => stripe.listRefunds(p.provider_id))).find((r) => r.metadata?.atc_refund_id === rid) : undefined;
-    const re = earlier ?? await this.#call(() => stripe.createRefund({ paymentIntent: p.provider_id, amount, reason: input.reason, metadata: { atc_payment_id: p.id, atc_refund_id: rid } }, providerKey));
-    const known = this.store.refundByProvider(String(re.id));
-    if (!known) {
+    // A retry was allowed the first time; now Stripe decides, with the amount asked then.
+    if (!earlier) this.#refundAmount(p, input.amount);
+    const stripe = this.#bounded();
+    let re = (await this.#call(() => stripe.listRefunds(p.provider_id))).find((r) => r.metadata?.atc_refund_id === rid);
+    if (re) fits({ amount: Number(re.amount), reason: re.reason ?? null });
+    else {
+      // Read again: another refund may have been made while Stripe was asked.
+      const amount = earlier?.amount ?? this.#refundAmount(this.get(id), input.amount);
+      re = await this.#send({ id: rid, kind: 'refund', hash: request.hash, amount, by }, () => stripe.createRefund({ paymentIntent: p.provider_id, amount, reason: input.reason, metadata: { atc_payment_id: p.id, atc_refund_id: rid } }, request.key));
+    }
+    const found = re;
+    if (!this.store.refundByProvider(String(found.id))) {
       const now = this.now();
       this.store.tx(() => {
-        this.store.insertRefund({ id: rid, payment_id: p.id, provider_id: String(re.id), status: 'pending', amount: Number(re.amount ?? amount), reason: input.reason ?? null, failure_reason: null, created_by: by, created_at: now, updated_at: now });
+        this.store.insertRefund({ id: rid, payment_id: p.id, provider_id: String(found.id), status: 'pending', amount: Number(found.amount), reason: input.reason ?? null, failure_reason: null, created_by: by, created_at: now, updated_at: now });
       });
     }
-    this.#applyProviderRefund(re, null);
-    const refund = /** @type {RefundRow} */ (this.store.refundByProvider(String(re.id)));
+    this.#applyProviderRefund(found, null);
+    const refund = /** @type {RefundRow} */ (this.store.refundByProvider(String(found.id)));
     return { refund, payment: this.get(p.id) };
   }
 
@@ -832,7 +952,8 @@ export class PaymentService {
     const old = now - this.config.limits.eventRetentionDays * 86_400_000;
     const expired = now - this.config.limits.idempotencyHours * 3_600_000;
     return {
-      idempotency: this.store.idemPrune(expired) + this.store.refundAttemptsPrune(expired),
+      // The note of a setup intent guards its secret for as long as Stripe would replay it.
+      idempotency: this.store.idemPrune(expired) + this.store.requestsPrune(Math.min(expired, now - 48 * 3_600_000)),
       events: this.store.eventsPrune(old),
       outbox: this.store.outboxPrune(old),
       orphans: this.store.orphansPrune(old),
@@ -907,7 +1028,7 @@ export class PaymentService {
       // A refund asked for here whose answer was lost keeps the id and the author it was asked with.
       const named = String(re.metadata?.atc_refund_id ?? '');
       const own = PaymentService.REFUND_ID.test(named) && !this.store.refund(named);
-      const created = { id: own ? named : PaymentService.deriveId('rf', String(re.id)), payment_id: p.id, provider_id: String(re.id), status: /** @type {RefundStatus} */ ('pending'), amount: Number(re.amount), reason: re.reason ?? null, failure_reason: null, created_by: (own && this.store.refundAttempt(named)?.created_by) || 'stripe', created_at: now, updated_at: now };
+      const created = { id: own ? named : PaymentService.deriveId('rf', String(re.id)), payment_id: p.id, provider_id: String(re.id), status: /** @type {RefundStatus} */ ('pending'), amount: Number(re.amount), reason: re.reason ?? null, failure_reason: null, created_by: (own && this.store.request(named)?.created_by) || 'stripe', created_at: now, updated_at: now };
       this.store.insertRefund(created);
       r = created;
     }
@@ -985,7 +1106,8 @@ export class PaymentService {
   }
 
   /**
-   * Save evidence on Stripe (merged with what was sent before); `submit` sends it to the issuer.
+   * Save evidence on Stripe (merged with what was sent before); `submit` sends it to the issuer. For an
+   * anonymized payment it goes to Stripe only, no copy is kept here.
    * @param {string} id @param {{ evidence: Record<string, string>, submit?: boolean }} input @param {string} actor
    */
   async disputeEvidence(id, input, actor) {
@@ -998,8 +1120,10 @@ export class PaymentService {
     const stripe = this.#provider();
     const res = await this.#call(() => stripe.updateDispute(d.id, input.evidence, input.submit === true));
     const now = this.now();
-    const merged = { ...JSON.parse(d.evidence), ...input.evidence };
-    this.store.disputeEvidence(d.id, JSON.stringify(merged), String(res.status ?? d.status), input.submit ? now : d.submitted_at, input.submit ? actor : d.submitted_by, now);
+    // Read again: other evidence, or an anonymization, may have come while Stripe was asked.
+    const cur = this.dispute(id);
+    const evidence = this.get(cur.payment_id).anonymized_at ? {} : { ...JSON.parse(cur.evidence), ...input.evidence };
+    this.store.disputeEvidence(id, JSON.stringify(evidence), String(res.status ?? cur.status), input.submit ? now : cur.submitted_at, input.submit ? actor : cur.submitted_by, now);
     return this.dispute(d.id);
   }
 

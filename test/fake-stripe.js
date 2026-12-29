@@ -28,7 +28,7 @@ export class FakeStripe {
     /** @type {{ available: { amount: number, currency: string }[], pending: { amount: number, currency: string }[] }} */ this.balance = { available: [], pending: [] };
     /** @type {Map<string, { request: string, status: number, body: string }>} */ this.idempotency = new Map();
     /** @type {{ method: string, path: string, idempotencyKey: string|null, params: Record<string, string> }[]} */ this.requests = [];
-    /** Answer the next N requests with this status (transient-failure tests); `remember` keeps the answer under the key, as Stripe does once a request has started. @type {{ count: number, status: number, remember?: boolean }} */
+    /** Answer the next N requests with this status (transient-failure tests); `remember` keeps the answer under the key, as Stripe does once a request has started; `method` spares the others. @type {{ count: number, status: number, remember?: boolean, method?: string }} */
     this.failNext = { count: 0, status: 500 };
     /** Carry out the next N writes and cut the connection instead of answering (lost-response tests). */
     this.dropNext = 0;
@@ -148,7 +148,7 @@ export class FakeStripe {
         if (!pi) return fail(404, 'invalid_request_error', 'no such intent');
         return send(200, JSON.parse(this.transition(pi.id, params.status, { error: params.error }).body));
       }
-      if (this.failNext.count > 0) { this.failNext.count--; const body = { error: { type: 'api_error', message: 'Something went wrong on our end', code: '' } }; if (key && this.failNext.remember) this.idempotency.set(key, { request: `${req.method} ${path} ${raw}`, status: this.failNext.status, body: JSON.stringify(body) }); return send(this.failNext.status, body); }
+      if (this.failNext.count > 0 && (!this.failNext.method || this.failNext.method === req.method)) { this.failNext.count--; const body = { error: { type: 'api_error', message: 'Something went wrong on our end', code: '' } }; if (key && this.failNext.remember) this.idempotency.set(key, { request: `${req.method} ${path} ${raw}`, status: this.failNext.status, body: JSON.stringify(body) }); return send(this.failNext.status, body); }
       const replay = key ? this.idempotency.get(key) : undefined;
       if (replay && replay.request !== `${req.method} ${path} ${raw}`) return fail(400, 'idempotency_error', `Keys for idempotent requests can only be used with the same parameters they were first used with. Try using a key other than '${key}' if you meant to execute a different request.`);
       if (replay) return answer(replay.status, replay.body, { 'idempotent-replayed': 'true' });
@@ -158,7 +158,7 @@ export class FakeStripe {
 
       if (req.method === 'GET' && path === '/v1/payment_intents') {
         const q = new URL(String(req.url), 'http://x').searchParams;
-        const all = [...this.intents.values()].filter((pi) => pi.created >= Number(q.get('created[gte]') ?? 0) && pi.created < Number(q.get('created[lt]') ?? Infinity)).reverse();
+        const all = [...this.intents.values()].filter((pi) => pi.created >= Number(q.get('created[gte]') ?? 0) && pi.created < Number(q.get('created[lt]') ?? Infinity) && (!q.get('customer') || pi.customer === q.get('customer'))).reverse();
         const start = q.get('starting_after') ? all.findIndex((pi) => pi.id === q.get('starting_after')) + 1 : 0;
         const limit = Number(q.get('limit') ?? 10);
         return send(200, { object: 'list', url: path, data: all.slice(start, start + limit), has_more: start + limit < all.length });

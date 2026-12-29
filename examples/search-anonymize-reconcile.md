@@ -25,7 +25,7 @@ pay -X POST $PAYMENTS/v1/customers/cst_mv8…/anonymize
 # { "customer": { "id": "cst_mv8…", "email": null, "name": null, "metadata": {}, "anonymizedAt": "…", … }, "paymentMethodsDetached": 1, "paymentsAnonymized": 14, "remaining": 0 }
 ```
 
-E-mail, name and metadata go here and at Stripe, the saved methods are detached, and every payment of the customer is anonymized as above. A call works for at most 25 s: while `remaining` is above 0, or after a `502`, call again and it goes on where it stopped. The customer cannot be charged or given a payment method afterwards (`409 INVALID_STATE`). Payments made with the same e-mail but without `customerId` are not part of the customer; find them with `?email=` and anonymize them one by one.
+E-mail, name and metadata go here and at Stripe, the saved methods are detached, and every payment of the customer is anonymized as above, including intents at Stripe that never got a payment here (counted in `paymentsAnonymized`). A charge that is running at that moment is anonymized as soon as it is recorded. A call works for at most 25 s: while `remaining` is above 0, or after a `502`, call again and it goes on where it stopped. The customer cannot be charged or given a payment method afterwards (`409 INVALID_STATE`). Payments made with the same e-mail but without `customerId` are not part of the customer; find them with `?email=` and anonymize them one by one.
 
 ## Reconcile with Stripe
 

@@ -44,10 +44,14 @@ export class PaymentStore {
       refundByProvider: raw.prepare('SELECT * FROM refunds WHERE provider_id = ?'),
       refundsOf: raw.prepare('SELECT * FROM refunds WHERE payment_id = ? ORDER BY created_at, id'),
       insertRefund: raw.prepare('INSERT INTO refunds (id, payment_id, provider_id, status, amount, reason, failure_reason, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
-      refundAttempt: raw.prepare('SELECT * FROM refund_attempts WHERE id = ?'),
-      insertRefundAttempt: raw.prepare('INSERT INTO refund_attempts (id, payment_id, amount, reason, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
-      refundAttemptsPrune: raw.prepare('DELETE FROM refund_attempts WHERE created_at < ?'),
+      request: raw.prepare('SELECT * FROM provider_requests WHERE id = ?'),
+      requestSent: raw.prepare(`INSERT INTO provider_requests (id, kind, request_hash, amount, created_by, first_sent_at, last_sent_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET first_sent_at = CASE WHEN ? THEN excluded.first_sent_at ELSE provider_requests.first_sent_at END, last_sent_at = excluded.last_sent_at`),
+      requestDrop: raw.prepare('DELETE FROM provider_requests WHERE id = ?'),
+      requestSeal: raw.prepare('UPDATE provider_requests SET request_hash = NULL WHERE id = ?'),
+      requestsPrune: raw.prepare("DELETE FROM provider_requests WHERE kind = 'setup' AND last_sent_at < ?"),
       orphan: raw.prepare('SELECT * FROM orphan_intents WHERE provider_id = ?'),
+      orphanOf: raw.prepare('SELECT * FROM orphan_intents WHERE payment_id = ? ORDER BY first_seen_at LIMIT 1'),
       upsertOrphan: raw.prepare(`INSERT INTO orphan_intents (provider_id, payment_id, status, amount, currency, provider_created, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider_id) DO UPDATE SET status = excluded.status, sightings = sightings + 1, last_seen_at = excluded.last_seen_at`),
       dropOrphan: raw.prepare('DELETE FROM orphan_intents WHERE provider_id = ?'),
@@ -137,6 +141,7 @@ export class PaymentStore {
   anonymize(id, now) {
     this.stmt.anonymize.run(now, now, id);
     this.stmt.clearEvidence.run(id);
+    this.stmt.requestSeal.run(id);
     this.#scrubResponses(id, (body) => {
       if (body.payment?.id !== id) return false;
       Object.assign(body.payment, { customerEmail: null, description: '', metadata: {}, lastError: null });
@@ -153,6 +158,7 @@ export class PaymentStore {
   /** Clear the person from a customer and from the stored answers naming it. Inside the caller's transaction. @param {string} id @param {number} now */
   anonymizeCustomer(id, now) {
     this.stmt.anonymizeCustomer.run(now, now, id);
+    this.stmt.requestSeal.run(id);
     this.#scrubResponses(id, (body) => {
       if (body.customer?.id !== id) return false;
       Object.assign(body.customer, { email: null, name: null, metadata: {} });
@@ -261,15 +267,22 @@ export class PaymentStore {
   refundsOf(paymentId) { return /** @type {any} */ (this.stmt.refundsOf.all(paymentId)); }
   /** @param {RefundRow} r */
   insertRefund(r) { this.stmt.insertRefund.run(r.id, r.payment_id, r.provider_id, r.status, r.amount, r.reason, r.failure_reason, r.created_by, r.created_at, r.updated_at); }
-  /** @param {string} id @returns {import('../types.js').RefundAttemptRow|undefined} */
-  refundAttempt(id) { return /** @type {any} */ (this.stmt.refundAttempt.get(id)); }
-  /** @param {import('../types.js').RefundAttemptRow} a */
-  insertRefundAttempt(a) { this.stmt.insertRefundAttempt.run(a.id, a.payment_id, a.amount, a.reason, a.created_by, a.created_at); }
-  /** @param {number} cutoff */
-  refundAttemptsPrune(cutoff) { return Number(this.stmt.refundAttemptsPrune.run(cutoff).changes); }
+  /** What is known of a request that makes an object at Stripe. @param {string} id @returns {import('../types.js').ProviderRequestRow|undefined} */
+  request(id) { return /** @type {any} */ (this.stmt.request.get(id)); }
+  /**
+   * Note that a request is about to be sent; `restart` when it is known that nothing came of the earlier ones.
+   * @param {{ id: string, kind: import('../types.js').ProviderRequestRow['kind'], hash: string, amount?: number, by: string }} r @param {number} now @param {boolean} [restart]
+   */
+  requestSent(r, now, restart = false) { this.stmt.requestSent.run(r.id, r.kind, r.hash, r.amount ?? null, r.by, now, now, restart ? 1 : 0); }
+  /** Stripe refused the request: nothing came of it. @param {string} id */
+  requestDrop(id) { this.stmt.requestDrop.run(id); }
+  /** Only setup intents: they leave no object here, and Stripe has forgotten their key. @param {number} cutoff */
+  requestsPrune(cutoff) { return Number(this.stmt.requestsPrune.run(cutoff).changes); }
 
   /** @param {string} providerId @returns {import('../types.js').OrphanRow|undefined} */
   orphan(providerId) { return /** @type {any} */ (this.stmt.orphan.get(providerId)); }
+  /** The orphan that names a payment id. @param {string} paymentId @returns {import('../types.js').OrphanRow|undefined} */
+  orphanOf(paymentId) { return /** @type {any} */ (this.stmt.orphanOf.get(paymentId)); }
   /** @param {{ providerId: string, paymentId: string, status: string, amount: number, currency: string, created: number }} o @param {number} now */
   upsertOrphan(o, now) { this.stmt.upsertOrphan.run(o.providerId, o.paymentId, o.status, o.amount, o.currency, o.created, now, now); }
   /** @param {string} providerId */

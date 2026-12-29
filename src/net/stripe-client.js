@@ -140,12 +140,12 @@ export class StripeClient {
   }
 
   /**
-   * One page (100, newest first) of the intents created in a window.
-   * @param {{ from: number, to: number, after?: string }} q  Epoch ms; Stripe counts in seconds, so the window is widened to whole ones.
+   * One page (100, newest first) of the intents created in a window, or of one customer.
+   * @param {{ from?: number, to?: number, customer?: string, after?: string }} q  Epoch ms; Stripe counts in seconds, so the window is widened to whole ones.
    * @returns {Promise<{ items: any[], more: boolean }>}
    */
-  async listPaymentIntents({ from, to, after }) {
-    const q = new URLSearchParams({ 'created[gte]': String(Math.floor(from / 1000)), 'created[lt]': String(Math.ceil(to / 1000)), limit: '100', ...(after ? { starting_after: after } : {}) });
+  async listPaymentIntents({ from, to, customer, after }) {
+    const q = new URLSearchParams({ ...(from === undefined ? {} : { 'created[gte]': String(Math.floor(from / 1000)) }), ...(to === undefined ? {} : { 'created[lt]': String(Math.ceil(to / 1000)) }), ...(customer ? { customer } : {}), limit: '100', ...(after ? { starting_after: after } : {}) });
     const list = await this.#call('GET', `/v1/payment_intents?${q}`);
     const items = Array.isArray(list.data) ? list.data : [];
     return { items, more: Boolean(list.has_more) && items.length > 0 };

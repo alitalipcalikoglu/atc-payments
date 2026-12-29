@@ -127,7 +127,7 @@
 
 /**
  * What a refund was first asked with, under its derived id.
- * @typedef {{ id: string, payment_id: string, amount: number, reason: string|null, created_by: string, created_at: number }} RefundAttemptRow
+ * @typedef {{ id: string, kind: 'payment'|'customer'|'refund'|'setup', request_hash: string|null, amount: number|null, created_by: string, first_sent_at: number, last_sent_at: number }} ProviderRequestRow
  */
 
 /**

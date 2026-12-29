@@ -22,8 +22,9 @@ info:
     (`Idempotent-Replayed: true`), with another body answers `409 IDEMPOTENCY_MISMATCH`. Stripe
     gets a key derived from it, and every id sent along is derived from it too, so retrying after a
     lost response repeats the same request and never charges twice. A key names one payment, customer
-    or refund for good: used again after the 24 hours it answers that same object (`409
-    IDEMPOTENCY_MISMATCH` with other parameters).
+    or refund for good: used again after the 24 hours it answers that same object to the same caller
+    (`409 IDEMPOTENCY_MISMATCH` for another caller behind the API key, for another body, or once the
+    object was anonymized).
 
 
     Auth: `Authorization: Bearer <api-key>` on every `/v1/*` and `/metrics` route except the
@@ -257,7 +258,7 @@ paths:
     post:
       operationId: atc-payments.payments.anonymize
       summary: Remove the person from a payment (write; irreversible)
-      description: "Clears customer e-mail, description and metadata here and at Stripe (receipt e-mail, description, metadata keys), and the local copies: dispute evidence, stored idempotency answers, metadata in outbox events. Amounts, status and the ledger stay; evidence already sent to Stripe stays there. Stripe is called first; a provider failure changes nothing. Sets `anonymizedAt`."
+      description: "Clears customer e-mail, description and metadata here and at Stripe (receipt e-mail, description, metadata keys), and the local copies: dispute evidence, stored idempotency answers, metadata in outbox events. Amounts, status and the ledger stay; evidence sent to Stripe stays there, and evidence sent later is not copied here. Stripe is called first; a provider failure changes nothing. Sets `anonymizedAt`."
       tags: [payments]
       responses:
         "200":
@@ -592,7 +593,7 @@ paths:
     post:
       operationId: atc-payments.customers.anonymize
       summary: Remove the person from a customer and all its payments (write; irreversible)
-      description: "Clears e-mail, name and metadata here and at Stripe, detaches the saved payment methods and anonymizes every payment of the customer. Ends within 25 s: when `remaining` is above 0, or after a `502`, call it again and it goes on where it stopped. The customer cannot be charged or given payment methods afterwards (`409 INVALID_STATE`)."
+      description: "Clears e-mail, name and metadata here and at Stripe, detaches the saved payment methods and anonymizes every payment of the customer, including intents at Stripe that have no payment here. Ends within 25 s: when `remaining` is above 0, or after a `502`, call it again and it goes on where it stopped. The customer cannot be charged or given payment methods afterwards (`409 INVALID_STATE`)."
       tags: [customers]
       responses:
         "200":
@@ -606,7 +607,7 @@ paths:
                   customer: { $ref: "#/components/schemas/Customer" }
                   paymentMethodsDetached: { type: integer }
                   paymentsAnonymized: { type: integer }
-                  remaining: { type: integer, description: Payments that still carry personal data. }
+                  remaining: { type: integer, description: "Payments that still carry personal data (at least this many); 0 = done." }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }

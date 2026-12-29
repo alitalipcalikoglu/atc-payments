@@ -42,7 +42,7 @@ curl -X POST "$PAY/v1/disputes/dp_1Q2w3E4r5T6y/evidence" -H "Authorization: Bear
   -d '{ "evidence": { "uncategorized_text": "Customer confirmed the purchase in support ticket #8812." }, "submit": true }'
 ```
 
-Accepted fields: `access_activity_log`, `billing_address`, `cancellation_policy_disclosure`, `cancellation_rebuttal`, `customer_email_address`, `customer_name`, `customer_purchase_ip`, `duplicate_charge_explanation`, `duplicate_charge_id`, `product_description`, `refund_policy_disclosure`, `refund_refusal_explanation`, `service_date`, `shipping_address`, `shipping_carrier`, `shipping_date`, `shipping_tracking_number`, `uncategorized_text` (each up to 20 000 characters). Files (receipts, shipping labels) are uploaded in the Stripe dashboard.
+Accepted fields: `access_activity_log`, `billing_address`, `cancellation_policy_disclosure`, `cancellation_rebuttal`, `customer_email_address`, `customer_name`, `customer_purchase_ip`, `duplicate_charge_explanation`, `duplicate_charge_id`, `product_description`, `refund_policy_disclosure`, `refund_refusal_explanation`, `service_date`, `shipping_address`, `shipping_carrier`, `shipping_date`, `shipping_tracking_number`, `uncategorized_text` (each up to 20 000 characters). Files (receipts, shipping labels) are uploaded in the Stripe dashboard. For an anonymized payment the evidence goes to Stripe only: `evidence` stays empty here.
 
 ## Accept a dispute
 

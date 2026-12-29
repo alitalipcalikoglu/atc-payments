@@ -24,7 +24,7 @@ Tests and type check: `npm test`, `npm run typecheck`. Tests use a local fake St
 - **Ledger**: `charge` (+), `refund` (−), `refund_reversal` (+), `dispute` (−), `dispute_reversal` (+) entries, one per Stripe object and kind, never changed.
 - **Payouts and balance**: Stripe payouts mirrored every `PAYOUT_SYNC_MINUTES`; `GET /v1/balance` compares the live provider balance with the ledger net per currency.
 - **Alerts**: `dispute.evidence_due` (once per open dispute inside `DISPUTE_WARN_HOURS`), `webhook.silent` (payments created, no webhook for `WEBHOOK_SILENCE_MINUTES`) and `payment.orphaned` (Stripe took money on an intent of this service that has no payment here), as outbox events, `ops.*` events and metrics.
-- **Idempotency key**: required on creates (payments, customers, setup intents), captures and refunds; same key + same body replays, another body is refused. A key names one object for good, and every id sent to Stripe is derived from it, so a retry repeats the same request ([examples/idempotency.md](examples/idempotency.md)).
+- **Idempotency key**: required on creates (payments, customers, setup intents), captures and refunds; same key + same body replays, another body is refused. A key names one object for good, for the caller and the body that used it first, and every id sent to Stripe is derived from it, so a retry repeats the same request ([examples/idempotency.md](examples/idempotency.md)).
 - **Outbox**: events for atc-webhook-out, written with the change, delivered with retries, in order per payment. Events that used up their attempts are listed and can be requeued ([examples/dead-events.md](examples/dead-events.md)).
 
 ## API
