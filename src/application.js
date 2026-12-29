@@ -68,7 +68,7 @@ export class Application {
     const maintain = () => {
       try {
         const r = this.service.maintain();
-        if (r.idempotency || r.events || r.outbox) app.log.info(r, 'payments retention');
+        if (r.idempotency || r.events || r.outbox || r.orphans) app.log.info(r, 'payments retention');
       } catch (err) { app.log.error({ err }, 'payments retention failed'); }
     };
     maintain();
@@ -81,7 +81,7 @@ export class Application {
     const alerts = () => {
       try {
         const r = this.service.alerts();
-        if (r.disputesWarned || r.webhookSilent) app.log.warn(r, 'payments alerts raised');
+        if (r.disputesWarned || r.webhookSilent || r.orphansAlerted) app.log.warn(r, 'payments alerts raised');
       } catch (err) { app.log.error({ err }, 'payments alerts failed'); }
     };
     let syncBusy = false;

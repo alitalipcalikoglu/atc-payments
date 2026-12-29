@@ -20,7 +20,10 @@ info:
     Creates and refunds need an `Idempotency-Key` header (8-255 characters of letters, digits and
     `._:-`), kept 24 hours per API key: the same key with the same body replays the stored answer
     (`Idempotent-Replayed: true`), with another body answers `409 IDEMPOTENCY_MISMATCH`. Stripe
-    gets a key derived from it, so retrying after a lost response never charges twice.
+    gets a key derived from it, and every id sent along is derived from it too, so retrying after a
+    lost response repeats the same request and never charges twice. A key names one payment, customer
+    or refund for good: used again after the 24 hours it answers that same object (`409
+    IDEMPOTENCY_MISMATCH` with other parameters).
 
 
     Auth: `Authorization: Bearer <api-key>` on every `/v1/*` and `/metrics` route except the
@@ -238,7 +241,7 @@ paths:
     post:
       operationId: atc-payments.payments.cancel
       summary: Cancel a pending or processing payment (write)
-      description: A canceled payment is returned as it is; succeeded or refunded ones answer `409 INVALID_STATE`.
+      description: "A canceled payment is returned as it is, also when only Stripe knew it was canceled. Succeeded or refunded ones answer `409 INVALID_STATE`; when Stripe is further than this service, its state is applied first."
       tags: [payments]
       responses:
         "200": { $ref: "#/components/responses/Detail" }
@@ -254,7 +257,7 @@ paths:
     post:
       operationId: atc-payments.payments.anonymize
       summary: Remove the person from a payment (write; irreversible)
-      description: Clears customer e-mail, description and metadata here and at Stripe (receipt e-mail, description, metadata keys). Amounts, status and the ledger stay. Stripe is called first; a provider failure changes nothing.
+      description: "Clears customer e-mail, description and metadata here and at Stripe (receipt e-mail, description, metadata keys), and the local copies: dispute evidence, stored idempotency answers, metadata in outbox events. Amounts, status and the ledger stay; evidence already sent to Stripe stays there. Stripe is called first; a provider failure changes nothing. Sets `anonymizedAt`."
       tags: [payments]
       responses:
         "200":
@@ -271,8 +274,8 @@ paths:
   /v1/reconciliation:
     post:
       operationId: atc-payments.reconciliation.run
-      summary: Compare payments created in a window with Stripe (write)
-      description: Reads each payment (at most 200, oldest first) from Stripe and lists those whose status or refunded amount differ. With `repair`, every differing payment is synced. With `payouts`, the provider's payouts are mirrored and the balance compared with the ledger in the same call.
+      summary: Compare payments created in a window with Stripe, both ways (write)
+      description: "Lists the PaymentIntents Stripe has in the window (at most 2000) and reports orphans: intents of this service that hold or moved money, are older than five minutes and have no payment here. Then reads each payment (at most 200, oldest first) from Stripe and lists those whose status or refunded amount differ. `repair` adopts orphans and syncs each differing payment as it is found. `payouts` mirrors the provider's payouts and compares the balance with the ledger. Everything together ends within 25 s. A step that fails is listed in `errors` and does not lose the rest; `502` only when nothing worked."
       tags: [payments]
       requestBody:
         required: true
@@ -294,14 +297,38 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [checked, truncated, nextFrom, mismatches, repaired]
+                required: [checked, truncated, nextFrom, mismatches, repaired, orphans, provider, errors, payouts]
                 properties:
-                  checked: { type: integer }
-                  truncated: { type: boolean, description: The window was cut, by the 200-payment cap or the 25 s time budget; continue from nextFrom. }
+                  checked: { type: integer, description: Payments compared with Stripe. }
+                  truncated: { type: boolean, description: "The window was cut: by the 200-payment cap, the 25 s budget, or Stripe not answering three times in a row. Continue from `nextFrom`." }
                   nextFrom: { type: [integer, 'null'], description: Epoch milliseconds to pass as from in the next call when truncated. }
                   mismatches: { type: array, items: { type: object, properties: { id: { type: string }, local: { type: object }, provider: { type: object } } } }
                   repaired: { type: integer }
-                  payouts: { oneOf: [{ type: 'null' }, { type: object, required: [synced, balance], properties: { synced: { type: integer, description: Payout rows written. }, balance: { $ref: "#/components/schemas/BalanceReport" } } }], description: "Only with `payouts: true`." }
+                  orphans:
+                    type: array
+                    items:
+                      type: object
+                      required: [providerId, paymentId, status, amount, currency, createdAt, adopted]
+                      properties:
+                        providerId: { type: string, description: Stripe PaymentIntent id. }
+                        paymentId: { type: string, description: The payment id its metadata names; the id of the new payment once adopted. }
+                        status: { type: string, enum: [processing, requires_capture, succeeded] }
+                        amount: { type: integer }
+                        currency: { type: string }
+                        createdAt: { type: string, format: date-time }
+                        adopted: { type: boolean, description: "`repair` created the payment (`createdBy: stripe`)." }
+                  provider: { type: object, required: [listed, truncated], properties: { listed: { type: integer, description: Intents Stripe listed in the window. }, truncated: { type: boolean, description: "Not all of them were read (newest first); use a smaller window." } } }
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      required: [step, id, code, message]
+                      properties:
+                        step: { type: string, enum: [provider, adopt, check, repair, payouts] }
+                        id: { type: [string, "null"], description: "Payment id, or the intent id for `adopt`." }
+                        code: { type: string }
+                        message: { type: string }
+                  payouts: { oneOf: [{ type: 'null' }, { type: object, required: [synced, balance], properties: { synced: { type: integer, description: Payout rows written. }, balance: { $ref: "#/components/schemas/BalanceReport" } } }], description: "Null without `payouts: true`, or when that step failed." }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -444,6 +471,58 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
+  /v1/outbox/dead:
+    get:
+      operationId: atc-payments.outbox.listDead
+      summary: Events for atc-webhook-out that used up their attempts
+      description: Kept for `EVENT_RETENTION_DAYS` after the last attempt.
+      tags: [ops]
+      parameters:
+        - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|100)$" } }
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  nextCursor: { type: [string, "null"] }
+                  items: { type: array, items: { $ref: "#/components/schemas/DeadEvent" } }
+        "400": { $ref: "#/components/responses/ListBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /v1/outbox/dead/requeue:
+    post:
+      operationId: atc-payments.outbox.requeueDead
+      summary: Give dead events a new set of attempts (write)
+      description: "Send either `seqs` or `all: true`. The idempotency key towards atc-webhook-out stays the same, so an event it did get is not fanned out twice. A `seq` that is not dead is skipped."
+      tags: [ops]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              maxProperties: 1
+              properties:
+                seqs: { type: array, minItems: 1, maxItems: 500, uniqueItems: true, items: { type: integer, minimum: 1 } }
+                all: { type: boolean, const: true }
+      responses:
+        "200":
+          description: How many dead events were queued again.
+          content:
+            application/json:
+              schema: { type: object, required: [requeued], properties: { requeued: { type: integer } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
   /v1/customers:
     post:
       operationId: atc-payments.customers.create
@@ -507,6 +586,32 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/customers/{id}/anonymize:
+    parameters: [{ $ref: "#/components/parameters/CustomerParam" }]
+    post:
+      operationId: atc-payments.customers.anonymize
+      summary: Remove the person from a customer and all its payments (write; irreversible)
+      description: "Clears e-mail, name and metadata here and at Stripe, detaches the saved payment methods and anonymizes every payment of the customer. Ends within 25 s: when `remaining` is above 0, or after a `502`, call it again and it goes on where it stopped. The customer cannot be charged or given payment methods afterwards (`409 INVALID_STATE`)."
+      tags: [customers]
+      responses:
+        "200":
+          description: What was done in this call.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [customer, paymentMethodsDetached, paymentsAnonymized, remaining]
+                properties:
+                  customer: { $ref: "#/components/schemas/Customer" }
+                  paymentMethodsDetached: { type: integer }
+                  paymentsAnonymized: { type: integer }
+                  remaining: { type: integer, description: Payments that still carry personal data. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/Disabled" }
 
   /v1/customers/{id}/setup-intents:
     parameters: [{ $ref: "#/components/parameters/CustomerParam" }, { $ref: "#/components/parameters/IdempotencyKey" }]
@@ -712,7 +817,7 @@ paths:
                   disputes: { type: object, additionalProperties: { type: integer }, description: Disputes by Stripe status. }
                   customers: { type: integer }
                   payouts: { type: object, properties: { count: { type: integer }, syncedAt: { type: [integer, "null"], description: Epoch milliseconds of the last payout sync. } } }
-                  alerts: { type: object, properties: { disputesDueSoon: { type: integer }, webhookLastReceivedAt: { type: [integer, "null"] }, webhookLastReceivedSeconds: { type: [integer, "null"] } } }
+                  alerts: { type: object, properties: { orphanIntents: { type: integer, description: Stripe intents of this service with money on them and no payment here. }, disputesDueSoon: { type: integer }, webhookLastReceivedAt: { type: [integer, "null"] }, webhookLastReceivedSeconds: { type: [integer, "null"] } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -735,7 +840,7 @@ components:
     Forbidden: { description: "`FORBIDDEN`: role.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     NotFound: { description: "`PAYMENT_NOT_FOUND`, `DISPUTE_NOT_FOUND`, `CUSTOMER_NOT_FOUND` or `PAYMENT_METHOD_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Conflict: { description: "`INVALID_STATE`, `AMOUNT_EXCEEDS_REMAINING`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-    ProviderError: { description: "`PROVIDER_ERROR`: Stripe unreachable, timed out, 429 or 5xx; retry with the same Idempotency-Key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    ProviderError: { description: "`PROVIDER_ERROR`: Stripe unreachable, timed out, refusing this service's key (401, 403), busy (409, 429) or 5xx. Never stored; retry with the same Idempotency-Key.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Disabled: { description: "`PROVIDER_DISABLED`: STRIPE_SECRET_KEY is not set.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     DisputeOne: { description: The dispute., content: { application/json: { schema: { type: object, required: [dispute], properties: { dispute: { $ref: "#/components/schemas/Dispute" } } } } } }
     Detail: { description: The payment., content: { application/json: { schema: { $ref: "#/components/schemas/PaymentDetail" } } } }
@@ -779,6 +884,7 @@ components:
         createdBy: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+        anonymizedAt: { type: [string, "null"], format: date-time, description: When the personal data was removed. }
     Refund:
       type: object
       properties:
@@ -821,7 +927,7 @@ components:
         updatedAt: { type: string, format: date-time }
     Customer:
       type: object
-      required: [id, email, name, metadata, provider, createdBy, createdAt, updatedAt]
+      required: [id, email, name, metadata, provider, createdBy, createdAt, updatedAt, anonymizedAt]
       properties:
         id: { type: string, description: "`cst_…`" }
         email: { type: [string, "null"] }
@@ -831,6 +937,19 @@ components:
         createdBy: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+        anonymizedAt: { type: [string, "null"], format: date-time }
+    DeadEvent:
+      type: object
+      required: [seq, type, subject, data, attempts, lastError, createdAt, deadAt]
+      properties:
+        seq: { type: integer }
+        type: { type: string }
+        subject: { type: [string, "null"], description: "The payment the event is about; its events are delivered in order." }
+        data: { type: object }
+        attempts: { type: integer }
+        lastError: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+        deadAt: { type: string, format: date-time }
     PaymentMethod:
       type: object
       required: [id, type]

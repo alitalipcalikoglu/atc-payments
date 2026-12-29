@@ -6,7 +6,7 @@ Cancel a payment the customer will not pay (`pending` or `processing`):
 pay -X POST $PAY/v1/payments/pay_mv8abcde0123456789abcdef/cancel
 ```
 
-Returns the payment detail with `status: "canceled"`; cancelling again returns it unchanged. Succeeded payments answer `409 INVALID_STATE` (refund them instead).
+Returns the payment detail with `status: "canceled"`; cancelling again returns it unchanged. Succeeded payments answer `409 INVALID_STATE` (refund them instead). When Stripe is ahead of this service, its state is applied first: a payment already canceled there is answered as canceled, one that was paid in the meantime becomes `succeeded` here and answers `409`. After a `502` simply cancel again.
 
 Sync when webhooks were missed (endpoint down, secret rotated):
 

@@ -24,7 +24,7 @@ test('dispute.evidence_due: warned once per open dispute inside DISPUTE_WARN_HOU
   await deliver(app, ev);
   const dp = JSON.parse(ev.body).data.object;
   // Due in 7 days: nothing yet.
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 });
   let list = (await app.inject({ url: '/v1/disputes?open=true', headers: headers(READ_KEY) })).json().items;
   assert.deepEqual([list[0].dueSoon, list[0].dueWarnedAt], [false, null]);
   assert.match((await app.inject({ url: '/metrics', headers: headers(READ_KEY) })).body, /payments_disputes_due_soon 0\n/);
@@ -32,8 +32,8 @@ test('dispute.evidence_due: warned once per open dispute inside DISPUTE_WARN_HOU
   // deadline in whole seconds from the wall clock, which may have ticked past the manual clock's
   // start, so one extra minute keeps the deadline inside the window on any second boundary.
   clock.advance(5 * 86_400_000 + 60_000);
-  assert.deepEqual(service.alerts(), { disputesWarned: 1, webhookSilent: false });
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
+  assert.deepEqual(service.alerts(), { disputesWarned: 1, webhookSilent: false, orphansAlerted: 0 });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 });
   const due = outbox(store).filter(([t]) => t === 'dispute.evidence_due');
   assert.equal(due.length, 1);
   assert.deepEqual([due[0][1].dispute.id, due[0][1].dispute.status, due[0][1].payment.id, typeof due[0][1].dispute.evidenceDueBy], [dp.id, 'needs_response', p.id, 'string']);
@@ -58,10 +58,10 @@ test('webhook.silent: raised once when payments were created but no webhook arri
   assert.equal(await metric(), -1, 'no webhook ever');
   // Quiet shop: no payments, no alert however long it stays silent.
   clock.advance(3_600_000);
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 });
   const p = (await app.inject({ method: 'POST', url: '/v1/payments', headers: headers(WRITE_KEY, idem()), payload: { amount: 1000, currency: 'eur' } })).json().payment;
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: true }, 'a payment with no webhook ever recorded');
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false }, 'once');
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: true, orphansAlerted: 0 }, 'a payment with no webhook ever recorded');
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 }, 'once');
   const first = outbox(store).filter(([t]) => t === 'webhook.silent');
   assert.deepEqual([first.length, first[0][1].lastWebhookAt, first[0][1].paymentsCreated, first[0][1].silenceMinutes], [1, null, 1, 30]);
   assert.deepEqual(o.buffer.map((e) => e.type), ['ops.payments.webhook_silent']);
@@ -71,16 +71,16 @@ test('webhook.silent: raised once when payments were created but no webhook arri
   pi.status = 'succeeded'; pi.amount_received = pi.amount;
   assert.equal((await deliver(app, fake.event('payment_intent.succeeded', pi, { t: Math.floor(clock.now() / 1000) }))).outcome, 'applied');
   assert.equal(await metric(), 0);
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 });
   // 29 minutes later with a new payment: still inside the window.
   clock.advance(29 * 60_000);
   await app.inject({ method: 'POST', url: '/v1/payments', headers: headers(WRITE_KEY, idem()), payload: { amount: 1000, currency: 'eur' } });
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 });
   assert.equal(await metric(), 29 * 60);
   // 31 minutes: silent again, once.
   clock.advance(2 * 60_000);
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: true });
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: true, orphansAlerted: 0 });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 });
   const second = outbox(store).filter(([t]) => t === 'webhook.silent');
   assert.deepEqual([second.length, typeof second[1][1].lastWebhookAt, second[1][1].paymentsCreated], [2, 'string', 1]);
   assert.equal((await app.inject({ url: '/v1/stats', headers: headers(READ_KEY) })).json().alerts.webhookLastReceivedSeconds, 31 * 60);
@@ -92,7 +92,7 @@ test('webhook.silent: never raised while the webhook endpoint is not configured'
   const { app, service } = await buildApp(fake, { ...WH, STRIPE_WEBHOOK_SECRET: '' }, {}, { now: clock.now });
   await app.inject({ method: 'POST', url: '/v1/payments', headers: headers(WRITE_KEY, idem()), payload: { amount: 1000, currency: 'eur' } });
   clock.advance(7_200_000);
-  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false });
+  assert.deepEqual(service.alerts(), { disputesWarned: 0, webhookSilent: false, orphansAlerted: 0 });
   await app.close();
 });
 

@@ -7,13 +7,13 @@ import { Database } from '../src/db.js';
 
 const check = (/** @type {Database} */ db, /** @type {string} */ table) => String(/** @type {any} */ (db.raw.prepare('SELECT sql FROM sqlite_schema WHERE type = ? AND name = ?').get('table', table)).sql);
 
-test('schema: version 4 widens the status and ledger kind constraints in place and adds customers, payouts, meta', () => {
+test('schema: the current version has the widened status and ledger kind constraints and every table', () => {
   const db = new Database(':memory:');
-  assert.equal(db.schemaVersion, 4);
+  assert.equal(db.schemaVersion, 5);
   assert.match(check(db, 'payments'), /'requires_capture'/);
   assert.match(check(db, 'ledger'), /'refund_reversal'/);
   const tables = db.raw.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_migrations%' ORDER BY name").all().map((r) => r.name);
-  assert.deepEqual(tables, ['audit_outbox', 'customers', 'disputes', 'idempotency', 'ledger', 'meta', 'outbox', 'payments', 'payouts', 'provider_events', 'refunds']);
+  assert.deepEqual(tables, ['audit_outbox', 'customers', 'disputes', 'idempotency', 'ledger', 'meta', 'orphan_intents', 'outbox', 'payments', 'payouts', 'provider_events', 'refund_attempts', 'refunds']);
   const now = Date.now();
   const insert = (/** @type {string} */ id, /** @type {string} */ status) => db.raw.prepare("INSERT INTO payments (id, provider_id, status, amount, currency, created_by, created_at, updated_at) VALUES (?, ?, ?, 100, 'eur', 't', ?, ?)").run(id, `pi_${id}`, status, now, now);
   insert('pay_a', 'requires_capture');
@@ -42,7 +42,7 @@ test('schema: upgrading a populated v3 database keeps rows and foreign keys and 
   old.close();
   try {
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 4);
+    assert.equal(db.schemaVersion, 5);
     assert.deepEqual(db.raw.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(/** @type {any} */ (db.raw.prepare('PRAGMA integrity_check').get()).integrity_check, 'ok');
     const p = /** @type {any} */ (db.raw.prepare("SELECT * FROM payments WHERE id = 'pay_old'").get());
@@ -59,8 +59,27 @@ test('schema: upgrading a populated v3 database keeps rows and foreign keys and 
     db.close();
     // A second open is a no-op.
     const again = new Database(path);
-    assert.equal(again.schemaVersion, 4);
+    assert.equal(again.schemaVersion, 5);
     again.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('schema: version 5 gives the events of an older outbox their payment and leaves none dead', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atc-payments-db-'));
+  const path = join(dir, 'payments.db');
+  class V4 extends Database { static MIGRATIONS = Database.MIGRATIONS.slice(0, 4); }
+  const old = new V4(path);
+  const add = (/** @type {string} */ type, /** @type {object} */ data) => old.raw.prepare('INSERT INTO outbox (type, data, created_at, next_at) VALUES (?, ?, 1, 1)').run(type, JSON.stringify(data));
+  add('payment.created', { id: 'pay_a' });
+  add('refund.succeeded', { refund: { id: 'rf_a' }, payment: { id: 'pay_a' } });
+  add('webhook.silent', { paymentsCreated: 1 });
+  old.close();
+  try {
+    const db = new Database(path);
+    assert.deepEqual(db.raw.prepare('SELECT subject, dead_at FROM outbox ORDER BY seq').all().map((r) => [r.subject, r.dead_at]), [['pay_a', null], ['pay_a', null], [null, null]]);
+    db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

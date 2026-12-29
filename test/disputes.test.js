@@ -69,3 +69,32 @@ test('disputes: unknown evidence fields are refused; accepting concedes and clos
   assert.equal((await app.inject({ url: '/v1/disputes/dp_missing0000', headers: headers(READ_KEY) })).json().error.code, 'DISPUTE_NOT_FOUND');
   await app.close();
 });
+
+test('disputes: webhooks out of order never reopen a closed dispute; the money side is still booked', async () => {
+  const { app, service, store } = await buildApp(fake, { WEBHOOK_OUT_URL: 'http://wh.test', WEBHOOK_OUT_API_KEY: 'k'.repeat(40) });
+  const { payment, disputeId } = await disputed(app);
+  const base = Math.floor(Date.now() / 1000);
+  const dp = structuredClone(fake.disputes.get(disputeId));
+  const deliver = (/** @type {string} */ type, /** @type {string} */ status, /** @type {number} */ created) => { const e = fake.event(type, { ...dp, status }, { created }); return service.webhook(e.body, e.signature).outcome; };
+  const announced = () => Number(store.raw.prepare("SELECT COUNT(*) AS n FROM outbox WHERE type = 'payment.disputed'").get()?.n);
+  assert.equal(deliver('charge.dispute.closed', 'won', base + 50), 'applied');
+  const n = announced();
+  assert.equal(deliver('charge.dispute.updated', 'needs_response', base + 40), 'ignored');
+  assert.equal(deliver('charge.dispute.updated', 'under_review', base + 50), 'ignored', 'the same second: closed wins');
+  assert.deepEqual([service.dispute(disputeId).status, announced()], ['won', n], 'nor is the old status announced');
+  assert.equal(deliver('charge.dispute.funds_withdrawn', 'needs_response', base + 30), 'applied', 'a late withdrawal is still money');
+  assert.equal(service.dispute(disputeId).status, 'won');
+  assert.equal(deliver('charge.dispute.funds_reinstated', 'won', base + 60), 'applied');
+  assert.deepEqual(store.ledgerOf(payment.id).map((l) => [l.kind, l.amount]), [['charge', 4200], ['dispute', -4200], ['dispute_reversal', 4200]]);
+  await app.close();
+});
+
+test('disputes: a webhook made before the dispute was accepted here does not reopen it', async () => {
+  const { app, service } = await buildApp(fake);
+  const { disputeId } = await disputed(app);
+  const old = fake.event('charge.dispute.updated', fake.disputes.get(disputeId), { created: Math.floor(Date.now() / 1000) - 1 });
+  assert.equal((await app.inject({ method: 'POST', url: `/v1/disputes/${disputeId}/accept`, headers: headers(WRITE_KEY) })).json().dispute.status, 'lost');
+  assert.equal(service.webhook(old.body, old.signature).outcome, 'ignored');
+  assert.equal(service.dispute(disputeId).status, 'lost');
+  await app.close();
+});

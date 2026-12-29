@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { StripeSignature } from '../net/stripe-signature.js';
 import { StripeError } from '../net/stripe-client.js';
 import { PaymentStore } from '../store/payment-store.js';
@@ -16,13 +16,14 @@ import { PaymentState } from './payment-state.js';
 /**
  * Payments through Stripe. Creates and refunds need a client idempotency key: the first request
  * runs, the same key with the same body replays the stored answer, the same key with another body
- * is refused. The provider gets an idempotency key derived from it, so a retry after a lost
- * response never charges or refunds twice. Webhooks (signature checked, each event id once) and
+ * is refused. The provider gets an idempotency key derived from it, and every id sent along (payment,
+ * customer, refund) is derived from that key too ({@link deriveId}), so a retry after a lost
+ * response sends exactly the same request and never charges or refunds twice. Webhooks (signature checked, each event id once) and
  * explicit syncs move payments through {@link PaymentState}; money movements are appended to the
  * ledger exactly once; every change queues an event for atc-webhook-out in the same transaction.
  * Saved customers charge off-session against a stored payment method; a manual capture authorises
  * first and takes the money (or part of it) later. The periodic {@link alerts} pass warns about
- * dispute evidence that is due and about a provider that has gone quiet; {@link syncPayouts} mirrors
+ * dispute evidence that is due, a provider that has gone quiet and money without a payment row; {@link syncPayouts} mirrors
  * Stripe's payouts so the ledger can be compared with the provider balance.
  */
 export class PaymentService {
@@ -30,6 +31,16 @@ export class PaymentService {
   static RECONCILE_MAX = 200;
   /** Wall-clock budget of one `reconcile()` call; the window is cut (`truncated`, `nextFrom`) when it runs out. */
   static RECONCILE_BUDGET_MS = 25_000;
+  /** Pages of 100 intents read from Stripe per `reconcile()` call. */
+  static RECONCILE_PAGES = 20;
+  /** `reconcile()` stops after this many payments in a row that Stripe did not answer for. */
+  static RECONCILE_MAX_FAILURES = 3;
+  /** An intent without a payment row this young may still be in the middle of its create. */
+  static ORPHAN_GRACE_MS = 300_000;
+  static PAYMENT_ID = /^pay_[0-9a-z]{6,12}[0-9a-f]{16}$/;
+  static REFUND_ID = /^rf_[0-9a-z]{6,12}[0-9a-f]{16}$/;
+  /** Dispute statuses Stripe never leaves. */
+  static CLOSED_DISPUTE = Object.freeze(['won', 'lost', 'warning_closed']);
   /**
    * Stripe's minimum charge per currency (minor units); `MIN_AMOUNT` applies on top. A currency not
    * listed has no provider minimum known here.
@@ -70,7 +81,8 @@ export class PaymentService {
 
   /**
    * Run `fn` once per (API key, idempotency key). Deterministic outcomes (success, or a 4xx
-   * refusal) are stored and replayed; transient failures release the key so the client can retry.
+   * refusal) are stored and replayed; transient failures release the key so the client can retry. A
+   * mismatch found while running (the key already names another object) is never stored either.
    * @param {string} keyId @param {string|undefined} idemKey @param {string} scope @param {unknown} body
    * @param {(providerKey: string) => Promise<{ status: number, body: unknown, stored?: unknown }>} fn  `stored` is what the replay store keeps when the live answer carries a secret.
    * @returns {Promise<IdempotentResult>}
@@ -87,17 +99,41 @@ export class PaymentService {
     }
     this.store.idemStart(keyId, idemKey, scope, hash, this.now());
     try {
-      const { stored, ...out } = await fn(`atc-payments:${keyId}:${idemKey}`);
+      const { stored, ...out } = await fn(PaymentService.providerKey(keyId, idemKey));
       this.store.idemDone(keyId, idemKey, out.status, stored === undefined ? out.body : stored);
       return { ...out, replayed: false };
     } catch (err) {
-      if (err instanceof PaymentError && err.statusCode < 500) this.store.idemDone(keyId, idemKey, err.statusCode, { error: { code: err.code, message: err.message } });
+      if (err instanceof PaymentError && err.statusCode < 500 && err.code !== 'IDEMPOTENCY_MISMATCH') this.store.idemDone(keyId, idemKey, err.statusCode, { error: { code: err.code, message: err.message } });
       else this.store.idemDrop(keyId, idemKey);
       throw err;
     }
   }
 
+  /** The Stripe idempotency key of a client key; hashed when it would pass Stripe's 255 characters. @param {string} keyId @param {string} idemKey */
+  static providerKey(keyId, idemKey) {
+    const key = `atc-payments:${keyId}:${idemKey}`;
+    return key.length <= 255 ? key : `atc-payments:${createHash('sha256').update(key).digest('hex')}`;
+  }
+
   /**
+   * `<prefix>_` + 28 hex characters, always the same for the same seed. Seeded with the provider key,
+   * a retry names the same object, which Stripe requires for a reused idempotency key; seeded with a
+   * provider id for objects made at Stripe.
+   * @param {'pay'|'cst'|'rf'} prefix @param {string} seed
+   */
+  static deriveId(prefix, seed) {
+    return `${prefix}_${createHash('sha256').update(`${prefix}:${seed}`).digest('hex').slice(0, 28)}`;
+  }
+
+  /** @param {string} what @returns {PaymentError} */
+  static #mismatch(what) {
+    return new PaymentError('IDEMPOTENCY_MISMATCH', `this Idempotency-Key already names ${what} with other parameters`);
+  }
+
+  /**
+   * An Idempotency-Key names one payment for good: with its row already here (the answer was lost, or
+   * the stored one has expired) the same request answers that payment again.
+   *
    * `customerId` + `paymentMethodId` charge a saved method off-session (the answer is final, no
    * client secret to confirm); `capture: 'manual'` authorises only, see {@link capture}.
    * @param {{ amount: number, currency: string, description?: string, customerEmail?: string, metadata?: Record<string, string>, customerId?: string, paymentMethodId?: string, capture?: 'automatic'|'manual' }} input
@@ -106,6 +142,17 @@ export class PaymentService {
   async create(input, by, providerKey) {
     const stripe = this.#provider();
     const currency = input.currency.toLowerCase();
+    const captureMethod = input.capture ?? 'automatic';
+    const id = PaymentService.deriveId('pay', providerKey);
+    const made = this.store.payment(id);
+    if (made) {
+      const same = made.amount === input.amount && made.currency === currency && made.capture_method === captureMethod && made.customer_id === (input.customerId ?? null)
+        // An adopted row knows the method Stripe used, not whether the caller named it.
+        && (made.created_by === 'stripe' || made.payment_method_id === (input.paymentMethodId ?? null));
+      if (!same) throw PaymentService.#mismatch(`payment ${id}`);
+      const current = await this.#call(() => stripe.retrievePaymentIntent(made.provider_id));
+      return { payment: this.#applyIntent(this.get(id), current, null).payment, clientSecret: String(current.client_secret ?? '') };
+    }
     const { maxAmount, currencies } = this.config.limits;
     if (!currencies.includes(currency)) throw new PaymentError('INVALID_ARGUMENT', `currency must be one of ${currencies.join(', ')}`);
     const minAmount = this.minAmount(currency);
@@ -113,27 +160,33 @@ export class PaymentService {
     const metadata = PaymentService.#metadata(input.metadata ?? {});
     if (input.paymentMethodId && !input.customerId) throw new PaymentError('INVALID_ARGUMENT', 'paymentMethodId needs customerId: a saved method belongs to a customer');
     const customer = input.customerId ? this.customer(input.customerId) : null;
+    if (customer?.anonymized_at) throw new PaymentError('INVALID_STATE', `customer ${customer.id} was anonymized and cannot be charged`);
     if (customer && input.paymentMethodId) await this.#methodOf(customer, input.paymentMethodId);
-    const captureMethod = input.capture ?? 'automatic';
-    const id = PaymentService.#id('pay', this.now());
-    const intent = await this.#call(() => stripe.createPaymentIntent({
+    let intent = await this.#call(() => stripe.createPaymentIntent({
       amount: input.amount, currency, description: input.description, receiptEmail: input.customerEmail ?? customer?.email ?? null, metadata: { ...metadata, atc_payment_id: id },
       customer: customer?.provider_id ?? null, paymentMethod: input.paymentMethodId ?? null, captureMethod,
     }, providerKey));
-    // A replayed provider key returns the intent of the first attempt (and its payment id).
+    // Webhooks that came before this row could not be applied and will not come again: when there were
+    // any (or this answer is a replay of a lost one), the intent as it is now decides, not the snapshot.
+    for (let seen = 0, orphan; (orphan = this.store.orphan(String(intent.id))) && orphan.sightings > seen;) {
+      seen = orphan.sightings;
+      const providerId = String(intent.id);
+      intent = await this.#call(() => stripe.retrievePaymentIntent(providerId));
+    }
     const known = this.store.byProvider(String(intent.id));
     if (known) return { payment: known, clientSecret: String(intent.client_secret ?? '') };
     const now = this.now();
     /** @type {PaymentRow} */
     const p = {
-      id: String(intent.metadata?.atc_payment_id ?? id), provider_id: String(intent.id), status: 'pending', provider_status: String(intent.status ?? ''),
+      id: this.store.payment(id) ? PaymentService.deriveId('pay', String(intent.id)) : id, provider_id: String(intent.id), status: 'pending', provider_status: String(intent.status ?? ''),
       amount: input.amount, currency, amount_refunded: 0, description: input.description ?? '', customer_email: input.customerEmail ?? customer?.email ?? null,
       metadata: JSON.stringify(metadata), last_error: null, capture_method: captureMethod, amount_captured: null, customer_id: customer?.id ?? null, payment_method_id: input.paymentMethodId ?? null,
       created_by: by, created_at: now, updated_at: now,
     };
     this.store.tx(() => {
       this.store.insertPayment(p);
-      this.#queue('payment.created', this.#event(p), now);
+      this.store.dropOrphan(p.provider_id);
+      this.#queue('payment.created', this.#event(p), now, p.id);
     });
     const after = this.#applyIntent(this.get(p.id), intent, null).payment;
     return { payment: after, clientSecret: String(intent.client_secret ?? '') };
@@ -147,26 +200,38 @@ export class PaymentService {
   /**
    * Take the money of an authorised (`requires_capture`) payment: all of it, or `amount` of it with
    * the rest released to the card. One capture per payment; Stripe cancels what is not captured
-   * within seven days (`payment_intent.canceled`, reason `automatic`).
+   * within seven days (`payment_intent.canceled`, reason `automatic`). A retry whose first answer was
+   * lost finds the payment already succeeded: Stripe replays the capture for the same key and refuses
+   * another one (`INVALID_STATE`).
    * @param {string} id @param {{ amount?: number }} input @param {string} providerKey
    */
   async capture(id, input, providerKey) {
     const p = this.get(id);
-    if (!PaymentState.capturable(p.status)) throw new PaymentError('INVALID_STATE', `a ${p.status} payment cannot be captured`);
+    const maybeRetry = p.capture_method === 'manual' && PaymentState.paid(p.status);
+    if (!PaymentState.capturable(p.status) && !maybeRetry) throw new PaymentError('INVALID_STATE', `a ${p.status} payment cannot be captured`);
     if (input.amount !== undefined && (input.amount <= 0 || input.amount > p.amount)) throw new PaymentError('INVALID_ARGUMENT', `amount must be between 1 and ${p.amount} (the authorised amount)`);
     const stripe = this.#provider();
     const intent = await this.#call(() => stripe.capturePaymentIntent(p.provider_id, input.amount, providerKey));
-    return this.#applyIntent(p, intent, null).payment;
+    return this.#applyIntent(this.get(id), intent, null).payment;
   }
 
-  /** Cancel at the provider; a canceled payment is returned as it is. @param {string} id */
+  /** Cancel at the provider; a canceled payment is returned as it is, also when only Stripe knew. @param {string} id */
   async cancel(id) {
     const p = this.get(id);
     if (p.status === 'canceled') return p;
     if (!PaymentState.cancelable(p.status)) throw new PaymentError('INVALID_STATE', `a ${p.status} payment cannot be canceled`);
     const stripe = this.#provider();
-    const intent = await this.#call(() => stripe.cancelPaymentIntent(p.provider_id, `atc-payments:cancel:${p.id}`));
-    return this.#applyIntent(p, intent, null).payment;
+    let intent;
+    try {
+      intent = await this.#call(() => stripe.cancelPaymentIntent(p.provider_id));
+    } catch (err) {
+      if (!(err instanceof PaymentError) || err.code !== 'INVALID_STATE') throw err;
+      // Stripe is further than this service: take its word, which is the wanted outcome when it is canceled.
+      intent = await this.#call(() => stripe.retrievePaymentIntent(p.provider_id));
+    }
+    const after = this.#applyIntent(this.get(id), intent, null).payment;
+    if (after.status !== 'canceled') throw new PaymentError('INVALID_STATE', `a ${after.status} payment cannot be canceled`);
+    return after;
   }
 
   /** The Stripe client secret of a payment, fetched fresh (it is never stored). @param {string} id */
@@ -176,12 +241,11 @@ export class PaymentService {
     return String(intent.client_secret ?? '');
   }
 
-  /** Read the intent from the provider and apply its status (when webhooks were missed). @param {string} id */
-  async sync(id) {
+  /** Read the intent from the provider and apply its status (when webhooks were missed). @param {string} id @param {import('../net/stripe-client.js').StripeClient} [stripe] */
+  async sync(id, stripe = this.#provider().within(PaymentService.RECONCILE_BUDGET_MS)) {
     const p = this.get(id);
-    const stripe = this.#provider();
     const intent = await this.#call(() => stripe.retrievePaymentIntent(p.provider_id));
-    const r = this.#applyIntent(p, intent, null);
+    const r = this.#applyIntent(this.get(id), intent, null);
     let refundsChanged = false;
     for (const re of await this.#call(() => stripe.listRefunds(p.provider_id))) if (this.#applyProviderRefund(re, null).outcome === 'applied') refundsChanged = true;
     // Refund rows are the record of what Stripe settled; the payment's refunded amount and status are
@@ -207,19 +271,20 @@ export class PaymentService {
     if (status !== p.status && !PaymentState.can(p.status, status) && !PaymentState.reversible(p.status, status)) return false;
     this.store.setRefunded(p.id, status, refunded, now);
     const after = /** @type {PaymentRow} */ (this.store.payment(p.id));
-    this.#queue(`payment.${status}`, this.#event(after), now);
+    this.#queue(`payment.${status}`, this.#event(after), now, p.id);
     return true;
   }
 
   /**
    * Remove the person from a payment: customer e-mail, description and metadata are cleared here and
-   * at Stripe (receipt e-mail, description, metadata keys); amounts, status and the ledger stay. The
-   * provider is called first, so a failure leaves everything as it was. Irreversible.
-   * @param {string} id @param {string} by
+   * at Stripe (receipt e-mail, description, metadata keys), and so are the local copies: dispute
+   * evidence, stored idempotency answers, queued and delivered outbox events. Amounts, status and the
+   * ledger stay; evidence already sent to Stripe stays there. The provider is called first, so a
+   * failure leaves everything as it was. Irreversible.
+   * @param {string} id @param {string} by @param {import('../net/stripe-client.js').StripeClient} [stripe]
    */
-  async anonymize(id, by) {
+  async anonymize(id, by, stripe = this.#provider()) {
     const p = this.get(id);
-    const stripe = this.#provider();
     await this.#call(() => stripe.clearPersonalData(p.provider_id, Object.keys(JSON.parse(p.metadata))));
     this.store.tx(() => { this.store.anonymize(p.id, this.now()); });
     this.audit?.record({ action: 'atc-payments.payment.anonymize', actor: { type: 'apikey', id: by }, target: { type: 'payment', id: p.id } });
@@ -227,42 +292,158 @@ export class PaymentService {
   }
 
   /**
-   * Compare the payments created in a window with what Stripe says (status and refunded amount) and
-   * list the differences; `repair` syncs every differing payment. At most 200 payments per call, oldest
-   * first, within {@link RECONCILE_BUDGET_MS} of wall-clock time: when either bound cuts the window,
-   * `truncated` is true and `nextFrom` is where the next call should start.
+   * Compare the payments created in a window with what Stripe says (status and refunded amount), and
+   * what Stripe has in that window with the payments here: an intent of this service that holds or
+   * moved money and has no payment row is an orphan (listed once it is {@link ORPHAN_GRACE_MS} old,
+   * a create may still be running before that). `repair` syncs every differing payment as it is found
+   * and adopts orphans. At most 200 payments per call, oldest first. The whole call, listing, checks,
+   * repairs and payouts together, ends within {@link RECONCILE_BUDGET_MS}: when a bound cuts the
+   * window, `truncated` is true and `nextFrom` is where the next call should start. A step that fails
+   * is reported in `errors` and does not lose the rest; only a call in which nothing worked throws.
    * With `payouts`, the provider's payouts are mirrored and the balance compared too ({@link balance}).
-   * @param {{ from: number, to: number, repair?: boolean, payouts?: boolean }} o
+   * @param {{ from: number, to: number, repair?: boolean, payouts?: boolean, by?: string }} o
    */
-  async reconcile({ from, to, repair = false, payouts = false }) {
-    const stripe = this.#provider();
-    const rows = this.store.inWindow(from, to, PaymentService.RECONCILE_MAX + 1);
+  async reconcile({ from, to, repair = false, payouts = false, by = 'atc-payments' }) {
+    const budget = PaymentService.RECONCILE_BUDGET_MS;
+    const stripe = this.#provider().within(budget);
     const started = this.now();
-    /** @type {PaymentRow[]} */
-    const checked = [];
+    /** @type {{ step: 'provider'|'adopt'|'check'|'repair'|'payouts', id: string|null, code: string, message: string }[]} */
+    const errors = [];
+    let worked = false;
+    /** @type {PaymentError|null} */
+    let first = null;
+    /** @template T @param {'provider'|'adopt'|'check'|'repair'|'payouts'} step @param {string|null} id @param {() => Promise<T>} fn @returns {Promise<{ ok: true, value: T }|{ ok: false, transient: boolean }>} */
+    const attempt = async (step, id, fn) => {
+      try {
+        const value = await fn();
+        worked = true;
+        return { ok: true, value };
+      } catch (err) {
+        if (!(err instanceof PaymentError)) throw err;
+        first ??= err;
+        errors.push({ step, id, code: err.code, message: err.message });
+        return { ok: false, transient: err.code === 'PROVIDER_ERROR' };
+      }
+    };
+
+    // Stripe's side first, on at most half the time: adopted payments are then checked like any other.
+    const listing = this.#provider().within(budget / 2);
+    const provider = { listed: 0, truncated: false };
+    /** @type {{ providerId: string, paymentId: string, status: string, amount: number, currency: string, createdAt: string, adopted: boolean }[]} */
+    const orphans = [];
+    for (let page = 0, after = ''; ; page++) {
+      if (page > 0 && (page >= PaymentService.RECONCILE_PAGES || this.now() - started >= budget / 2)) { provider.truncated = true; break; }
+      const r = await attempt('provider', null, () => this.#call(() => listing.listPaymentIntents({ from, to, after })));
+      if (!r.ok) { provider.truncated = true; break; }
+      provider.listed += r.value.items.length;
+      for (const intent of r.value.items) {
+        if (!this.#isOrphan(intent) || Number(intent.created) * 1000 > this.now() - PaymentService.ORPHAN_GRACE_MS) continue;
+        this.#noteOrphan(intent);
+        const o = { providerId: String(intent.id), paymentId: String(intent.metadata.atc_payment_id), status: String(intent.status), amount: Number(intent.amount), currency: String(intent.currency), createdAt: new Date(Number(intent.created) * 1000).toISOString(), adopted: false };
+        orphans.push(o);
+        if (!repair) continue;
+        const a = await attempt('adopt', o.providerId, () => this.#adopt(o.providerId, by, stripe));
+        if (a.ok) { o.adopted = true; o.paymentId = a.value.id; }
+      }
+      if (!r.value.more) break;
+      after = String(r.value.items.at(-1).id);
+    }
+
+    const rows = this.store.inWindow(from, to, PaymentService.RECONCILE_MAX + 1);
     /** @type {{ id: string, local: { status: string, amountRefunded: number }, provider: { status: string, amountRefunded: number } }[]} */
     const mismatches = [];
-    for (const p of rows.slice(0, PaymentService.RECONCILE_MAX)) {
-      if (checked.length > 0 && this.now() - started >= PaymentService.RECONCILE_BUDGET_MS) break;
-      checked.push(p);
-      const intent = await this.#call(() => stripe.retrievePaymentIntent(p.provider_id));
-      const refunds = await this.#call(() => stripe.listRefunds(p.provider_id));
-      const providerRefunded = refunds.filter((r) => r.status === 'succeeded').reduce((a, r) => a + Number(r.amount), 0);
-      const providerStatus = PaymentState.fromProvider(String(intent.status ?? '')) ?? String(intent.status);
-      const received = Number(intent.amount_received);
-      const paid = Number.isInteger(received) && received > 0 ? received : p.amount;
-      const refundStatus = providerRefunded >= paid ? 'refunded' : providerRefunded > 0 ? 'partially_refunded' : providerStatus;
-      const effective = providerStatus === 'succeeded' ? refundStatus : providerStatus;
-      if (effective !== p.status || providerRefunded !== p.amount_refunded) {
-        mismatches.push({ id: p.id, local: { status: p.status, amountRefunded: p.amount_refunded }, provider: { status: effective, amountRefunded: providerRefunded } });
-      }
-    }
+    let checked = 0;
     let repaired = 0;
-    if (repair) for (const m of mismatches) { await this.sync(m.id); repaired += 1; }
-    const truncated = rows.length > checked.length;
-    const last = checked.at(-1);
-    const payoutReport = payouts ? { synced: await this.syncPayouts(), balance: await this.balance() } : null;
-    return { checked: checked.length, truncated, nextFrom: truncated && last ? last.created_at + 1 : null, mismatches, repaired, payouts: payoutReport };
+    let visited = 0;
+    /** Transient failures in a row up to the current payment: Stripe is not answering, so stop and resume there. */
+    let failing = 0;
+    for (const p of rows.slice(0, PaymentService.RECONCILE_MAX)) {
+      if (visited > 0 && this.now() - started >= budget) break;
+      const r = await attempt('check', p.id, () => this.#compare(p, stripe));
+      visited++;
+      if (!r.ok) {
+        failing = r.transient ? failing + 1 : 0;
+        if (failing >= PaymentService.RECONCILE_MAX_FAILURES) break;
+        continue;
+      }
+      failing = 0;
+      checked++;
+      if (!r.value) continue;
+      mismatches.push(r.value);
+      if (repair && (await attempt('repair', p.id, () => this.sync(p.id, stripe))).ok) repaired++;
+    }
+    const resume = rows[visited - failing];
+    const truncated = (visited < rows.length || failing > 0) && resume !== undefined;
+    const done = rows[visited - failing - 1];
+    const payoutReport = payouts ? await attempt('payouts', null, async () => ({ synced: await this.syncPayouts(stripe), balance: await this.balance(stripe) })) : null;
+    if (!worked && first) throw first;
+    return {
+      checked, truncated, nextFrom: truncated ? Math.min(resume.created_at, done ? done.created_at + 1 : Infinity) : null, mismatches, repaired,
+      orphans, provider, errors, payouts: payoutReport?.ok ? payoutReport.value : null,
+    };
+  }
+
+  /** The difference between a payment here and at Stripe, or null when they agree. @param {PaymentRow} p @param {import('../net/stripe-client.js').StripeClient} stripe */
+  async #compare(p, stripe) {
+    const intent = await this.#call(() => stripe.retrievePaymentIntent(p.provider_id));
+    const refunds = await this.#call(() => stripe.listRefunds(p.provider_id));
+    const providerRefunded = refunds.filter((r) => r.status === 'succeeded').reduce((a, r) => a + Number(r.amount), 0);
+    const providerStatus = PaymentState.fromProvider(String(intent.status ?? '')) ?? String(intent.status);
+    const received = Number(intent.amount_received);
+    const paid = Number.isInteger(received) && received > 0 ? received : p.amount;
+    const effective = providerStatus === 'succeeded' ? PaymentState.paidWith(paid, providerRefunded) : providerStatus;
+    // Read again: a webhook may have moved the payment while Stripe was asked.
+    const cur = this.get(p.id);
+    if (effective === cur.status && providerRefunded === cur.amount_refunded) return null;
+    return { id: p.id, local: { status: cur.status, amountRefunded: cur.amount_refunded }, provider: { status: effective, amountRefunded: providerRefunded } };
+  }
+
+  // ---- orphans: intents of this service without a payment here
+
+  /** Whether an intent carries this service's metadata. @param {any} intent */
+  static #ours(intent) {
+    return PaymentService.PAYMENT_ID.test(String(intent.metadata?.atc_payment_id ?? ''));
+  }
+
+  /** @param {any} intent */
+  #isOrphan(intent) {
+    return PaymentService.#ours(intent) && PaymentStore.MONEY_INTENT.includes(String(intent.status)) && !this.store.byProvider(String(intent.id));
+  }
+
+  /** Remember an orphan (or its newer status); an intent without money on it is only followed, never started. @param {any} intent */
+  #noteOrphan(intent) {
+    if (!PaymentStore.MONEY_INTENT.includes(String(intent.status)) && !this.store.orphan(String(intent.id))) return;
+    this.store.upsertOrphan({ providerId: String(intent.id), paymentId: String(intent.metadata.atc_payment_id), status: String(intent.status), amount: Number(intent.amount ?? 0), currency: String(intent.currency ?? ''), created: Number(intent.created ?? 0) * 1000 }, this.now());
+  }
+
+  /**
+   * Give an orphan its payment row, from what Stripe holds, then sync it (status, captured amount,
+   * refunds). It keeps the id its metadata names, so the caller's retry with the same
+   * Idempotency-Key finds it.
+   * @param {string} providerId @param {string} by @param {import('../net/stripe-client.js').StripeClient} stripe
+   */
+  async #adopt(providerId, by, stripe) {
+    const intent = await this.#call(() => stripe.retrievePaymentIntent(providerId));
+    const known = this.store.byProvider(providerId);
+    if (known) return known;
+    const named = String(intent.metadata?.atc_payment_id ?? '');
+    const now = this.now();
+    const customer = intent.customer ? this.store.customerByProvider(String(intent.customer)) : undefined;
+    /** @type {PaymentRow} */
+    const p = {
+      id: PaymentService.PAYMENT_ID.test(named) && !this.store.payment(named) ? named : PaymentService.deriveId('pay', providerId), provider_id: providerId, status: 'pending', provider_status: String(intent.status ?? ''),
+      amount: Number(intent.amount), currency: String(intent.currency), amount_refunded: 0, description: String(intent.description ?? ''), customer_email: intent.receipt_email ? String(intent.receipt_email) : null,
+      metadata: JSON.stringify(Object.fromEntries(Object.entries(intent.metadata ?? {}).filter(([k]) => !k.startsWith('atc_')))), last_error: null, capture_method: intent.capture_method === 'manual' ? 'manual' : 'automatic', amount_captured: null,
+      customer_id: customer?.id ?? null, payment_method_id: customer && intent.payment_method ? String(intent.payment_method) : null, created_by: 'stripe', created_at: Number(intent.created) * 1000, updated_at: now,
+    };
+    this.store.tx(() => {
+      this.store.insertPayment(p);
+      this.store.dropOrphan(providerId);
+      this.#queue('payment.created', this.#event(p), now, p.id);
+      this.audit?.record({ action: 'atc-payments.payment.adopt', actor: { type: 'apikey', id: by }, target: { type: 'payment', id: p.id }, meta: { provider: providerId, amount: p.amount, currency: p.currency, status: p.provider_status } });
+    });
+    this.#applyIntent(p, intent, null);
+    return (await this.sync(p.id, stripe)).payment;
   }
 
   // ---- customers and saved payment methods
@@ -281,15 +462,46 @@ export class PaymentService {
   async createCustomer(input, by, providerKey) {
     const stripe = this.#provider();
     const metadata = PaymentService.#metadata(input.metadata ?? {});
-    const id = PaymentService.#id('cst', this.now());
+    const id = PaymentService.deriveId('cst', providerKey);
+    const made = this.store.customer(id);
+    if (made) {
+      if (!made.anonymized_at && (made.email !== (input.email ?? null) || made.name !== (input.name ?? null))) throw PaymentService.#mismatch(`customer ${id}`);
+      return made;
+    }
     const cus = await this.#call(() => stripe.createCustomer({ email: input.email ?? null, name: input.name ?? null, metadata: { ...metadata, atc_customer_id: id } }, providerKey));
     const known = this.store.customerByProvider(String(cus.id));
     if (known) return known;
     const now = this.now();
     /** @type {CustomerRow} */
-    const c = { id: String(cus.metadata?.atc_customer_id ?? id), provider_id: String(cus.id), email: input.email ?? null, name: input.name ?? null, metadata: JSON.stringify(metadata), created_by: by, created_at: now, updated_at: now };
+    const c = { id, provider_id: String(cus.id), email: input.email ?? null, name: input.name ?? null, metadata: JSON.stringify(metadata), created_by: by, created_at: now, updated_at: now };
     this.store.tx(() => { this.store.insertCustomer(c); });
     return c;
+  }
+
+  /**
+   * Remove the person from a customer: e-mail, name and metadata here and at Stripe, the saved payment
+   * methods (detached) and every payment of the customer ({@link anonymize}). Bounded by
+   * {@link RECONCILE_BUDGET_MS}: `remaining` payments are left for another call, which goes on where
+   * this one stopped, as does a call after a provider failure. Irreversible; the customer can no
+   * longer be charged.
+   * @param {string} id @param {string} by
+   */
+  async anonymizeCustomer(id, by) {
+    const c = this.customer(id);
+    const started = this.now();
+    const stripe = this.#provider().within(PaymentService.RECONCILE_BUDGET_MS);
+    await this.#call(() => stripe.clearCustomer(c.provider_id, Object.keys(JSON.parse(c.metadata))));
+    const methods = await this.#call(() => stripe.listPaymentMethods(c.provider_id));
+    for (const pm of methods) await this.#call(() => stripe.detachPaymentMethod(String(pm.id)));
+    if (!c.anonymized_at) this.store.tx(() => { this.store.anonymizeCustomer(id, this.now()); });
+    const left = this.store.customerPaymentsLeft(id);
+    let anonymized = 0;
+    for (const pid of left) {
+      if (this.now() - started >= PaymentService.RECONCILE_BUDGET_MS) break;
+      await this.anonymize(pid, by, stripe);
+      anonymized++;
+    }
+    return { customer: this.customer(id), paymentMethodsDetached: methods.length, paymentsAnonymized: anonymized, remaining: left.length - anonymized };
   }
 
   /**
@@ -299,6 +511,7 @@ export class PaymentService {
    */
   async createSetupIntent(customerId, providerKey) {
     const c = this.customer(customerId);
+    if (c.anonymized_at) throw new PaymentError('INVALID_STATE', `customer ${c.id} was anonymized and takes no payment methods`);
     const stripe = this.#provider();
     const si = await this.#call(() => stripe.createSetupIntent(c.provider_id, { atc_customer_id: c.id }, providerKey));
     return { setupIntent: { id: String(si.id), status: String(si.status ?? ''), customerId: c.id }, clientSecret: String(si.client_secret ?? '') };
@@ -345,9 +558,9 @@ export class PaymentService {
   /**
    * Mirror the provider's newest payouts (one page of 100: statuses of recent payouts change from
    * pending to paid or failed, so the page is re-read each time). Returns how many rows were written.
+   * @param {import('../net/stripe-client.js').StripeClient} [stripe]
    */
-  async syncPayouts() {
-    const stripe = this.#provider();
+  async syncPayouts(stripe = this.#provider()) {
     const list = await this.#call(() => stripe.listPayouts(100));
     const now = this.now();
     this.store.tx(() => {
@@ -368,9 +581,9 @@ export class PaymentService {
   /**
    * The provider's balance (available + pending, live) next to the ledger net per currency. `delta`
    * is provider minus ledger: fees, payouts already made and anything not recorded here.
+   * @param {import('../net/stripe-client.js').StripeClient} [stripe]
    */
-  async balance() {
-    const stripe = this.#provider();
+  async balance(stripe = this.#provider()) {
     const b = await this.#call(() => stripe.retrieveBalance());
     /** @type {Map<string, { available: number, pending: number }>} */
     const byCurrency = new Map();
@@ -391,7 +604,10 @@ export class PaymentService {
    *   per dispute (`due_warned_at`), with the operational event `ops.payments.dispute_due`;
    * - `webhook.silent`: payments were created in the last `WEBHOOK_SILENCE_MINUTES` but no provider
    *   webhook arrived in that time while the endpoint is configured; once per silence (the next
-   *   webhook re-arms it), with `ops.payments.webhook_silent`.
+   *   webhook re-arms it), with `ops.payments.webhook_silent`;
+   * - `payment.orphaned`: Stripe holds or took money on an intent of this service that has had no
+   *   payment here for {@link ORPHAN_GRACE_MS}, once per intent, with `ops.payments.orphan_intent`.
+   *   `reconcile` with `repair` adopts it.
    */
   alerts() {
     const now = this.now();
@@ -401,7 +617,7 @@ export class PaymentService {
       this.store.tx(() => {
         this.store.disputeWarned(d.id, now);
         const data = { dispute: { id: d.id, status: d.status, reason: d.reason, amount: d.amount, currency: d.currency, evidenceDueBy: new Date(Number(d.evidence_due_by)).toISOString() }, payment: { id: d.payment_id } };
-        this.#queue('dispute.evidence_due', data, now);
+        this.#queue('dispute.evidence_due', data, now, d.payment_id);
         this.ops.publish('ops.payments.dispute_due', { source: 'atc-payments', ...data });
       });
       disputesWarned++;
@@ -417,21 +633,32 @@ export class PaymentService {
       if (created > 0 && armed) {
         this.store.tx(() => {
           const data = { lastWebhookAt: lastWebhookAt === null ? null : new Date(lastWebhookAt).toISOString(), paymentsCreated: created, silenceMinutes: webhookSilenceMinutes };
-          this.#queue('webhook.silent', data, now);
+          this.#queue('webhook.silent', data, now, null);
           this.ops.publish('ops.payments.webhook_silent', { source: 'atc-payments', ...data });
           this.store.setMeta('webhook_silent_alerted_at', String(now));
         });
         webhookSilent = true;
       }
     }
-    return { disputesWarned, webhookSilent };
+    let orphansAlerted = 0;
+    for (const o of this.store.orphansStanding(now - PaymentService.ORPHAN_GRACE_MS)) {
+      if (o.alerted_at !== null) continue;
+      this.store.tx(() => {
+        const data = { providerId: o.provider_id, paymentId: o.payment_id, status: o.status, amount: o.amount, currency: o.currency, createdAt: new Date(o.provider_created).toISOString() };
+        this.#queue('payment.orphaned', data, now, o.payment_id);
+        this.ops.publish('ops.payments.orphan_intent', { source: 'atc-payments', ...data });
+        this.store.orphanAlerted(o.provider_id, now);
+      });
+      orphansAlerted++;
+    }
+    return { disputesWarned, webhookSilent, orphansAlerted };
   }
 
   /** Facts the metrics and stats expose about the alerts. */
   alertState() {
     const now = this.now();
     const last = this.store.lastEventAt();
-    return { disputesDueSoon: this.store.disputesDueCount(now + this.config.alerts.disputeWarnHours * 3_600_000), webhookLastReceivedAt: last, webhookLastReceivedSeconds: last === null ? null : Math.max(0, Math.round((now - last) / 1000)) };
+    return { orphanIntents: this.store.orphansStanding(now - PaymentService.ORPHAN_GRACE_MS).length, disputesDueSoon: this.store.disputesDueCount(now + this.config.alerts.disputeWarnHours * 3_600_000), webhookLastReceivedAt: last, webhookLastReceivedSeconds: last === null ? null : Math.max(0, Math.round((now - last) / 1000)) };
   }
 
   /** What was actually taken: the captured amount of a manual capture, else the full amount. @param {PaymentRow} p */
@@ -445,30 +672,46 @@ export class PaymentService {
   }
 
   /**
-   * Refund all that is left, or `amount` of it.
+   * Refund all that is left, or `amount` of it. The amount is written down before Stripe is asked, so
+   * a retry under the same key repeats the first request even when "all that is left" has changed
+   * since, and a refund Stripe already made for it is found instead of made again.
    * @param {string} id @param {{ amount?: number, reason?: string }} input @param {string} by @param {string} providerKey
    * @returns {Promise<{ refund: RefundRow, payment: PaymentRow }>}
    */
   async refund(id, input, by, providerKey) {
     const p = this.get(id);
-    if (!PaymentState.refundable(p.status)) throw new PaymentError('INVALID_STATE', `a ${p.status} payment cannot be refunded`);
-    const remaining = this.refundable(p);
-    const amount = input.amount ?? remaining;
-    if (amount <= 0 || amount > remaining) throw new PaymentError('AMOUNT_EXCEEDS_REMAINING', `at most ${remaining} can be refunded`, { remaining });
+    const rid = PaymentService.deriveId('rf', providerKey);
+    const made = this.store.refund(rid);
+    const before = made ?? this.store.refundAttempt(rid);
+    if (before && (before.payment_id !== p.id || (input.amount !== undefined && input.amount !== before.amount) || (input.reason ?? null) !== before.reason)) throw PaymentService.#mismatch(`refund ${rid} of payment ${before.payment_id}`);
+    if (made) return { refund: made, payment: p };
+    // A retry was allowed the first time; now Stripe decides, with the amount asked then.
+    const amount = before ? before.amount : this.#refundAmount(p, input.amount);
     if (input.reason && !PaymentService.REFUND_REASONS.includes(input.reason)) throw new PaymentError('INVALID_ARGUMENT', `reason must be one of ${PaymentService.REFUND_REASONS.join(', ')}`);
     const stripe = this.#provider();
-    const rid = PaymentService.#id('rf', this.now());
-    const re = await this.#call(() => stripe.createRefund({ paymentIntent: p.provider_id, amount, reason: input.reason, metadata: { atc_payment_id: p.id, atc_refund_id: rid } }, providerKey));
+    if (!before) this.store.insertRefundAttempt({ id: rid, payment_id: p.id, amount, reason: input.reason ?? null, created_by: by, created_at: this.now() });
+    // Stripe forgets a key after a day; the refund itself still carries our id.
+    const earlier = before ? (await this.#call(() => stripe.listRefunds(p.provider_id))).find((r) => r.metadata?.atc_refund_id === rid) : undefined;
+    const re = earlier ?? await this.#call(() => stripe.createRefund({ paymentIntent: p.provider_id, amount, reason: input.reason, metadata: { atc_payment_id: p.id, atc_refund_id: rid } }, providerKey));
     const known = this.store.refundByProvider(String(re.id));
     if (!known) {
       const now = this.now();
       this.store.tx(() => {
-        this.store.insertRefund({ id: String(re.metadata?.atc_refund_id ?? rid), payment_id: p.id, provider_id: String(re.id), status: 'pending', amount: Number(re.amount ?? amount), reason: input.reason ?? null, failure_reason: null, created_by: by, created_at: now, updated_at: now });
+        this.store.insertRefund({ id: rid, payment_id: p.id, provider_id: String(re.id), status: 'pending', amount: Number(re.amount ?? amount), reason: input.reason ?? null, failure_reason: null, created_by: by, created_at: now, updated_at: now });
       });
     }
     this.#applyProviderRefund(re, null);
     const refund = /** @type {RefundRow} */ (this.store.refundByProvider(String(re.id)));
     return { refund, payment: this.get(p.id) };
+  }
+
+  /** What a new refund may take: `asked`, or all that is left. @param {PaymentRow} p @param {number|undefined} asked */
+  #refundAmount(p, asked) {
+    if (!PaymentState.refundable(p.status)) throw new PaymentError('INVALID_STATE', `a ${p.status} payment cannot be refunded`);
+    const remaining = this.refundable(p);
+    const amount = asked ?? remaining;
+    if (amount <= 0 || amount > remaining) throw new PaymentError('AMOUNT_EXCEEDS_REMAINING', `at most ${remaining} can be refunded`, { remaining });
+    return amount;
   }
 
   /**
@@ -498,7 +741,11 @@ export class PaymentService {
     let r = { outcome: 'ignored', paymentId: null, detail: 'event type not handled' };
     if (type.startsWith('payment_intent.') && obj.object === 'payment_intent') {
       const p = this.store.byProvider(String(obj.id));
-      if (!p) r = { outcome: 'unknown', paymentId: null, detail: 'payment intent not created through this service' };
+      if (!p && PaymentService.#ours(obj)) {
+        // Either its create is still running (and will read the intent again), or its row was lost: see alerts().
+        this.#noteOrphan(obj);
+        r = { outcome: 'unknown', paymentId: null, detail: `payment intent of this service without a payment here (${String(obj.metadata.atc_payment_id)})` };
+      } else if (!p) r = { outcome: 'unknown', paymentId: null, detail: 'payment intent not created through this service' };
       else {
         const a = this.#applyIntent(p, obj, actor);
         r = { outcome: a.applied ? 'applied' : 'ignored', paymentId: p.id, detail: a.detail };
@@ -508,18 +755,7 @@ export class PaymentService {
       const p = this.store.byProvider(String(obj.payment_intent ?? ''));
       if (!p) r = { outcome: 'unknown', paymentId: null, detail: 'dispute of a payment not created through this service' };
       else {
-        const amount = Number(obj.amount ?? 0);
-        const currency = String(obj.currency ?? p.currency);
-        this.store.tx(() => {
-          this.store.upsertDispute({ id: String(obj.id), paymentId: p.id, amount, currency, reason: String(obj.reason ?? ''), status: String(obj.status ?? ''), dueBy: obj.evidence_details?.due_by ? Number(obj.evidence_details.due_by) * 1000 : null }, this.now());
-          // The money side: Stripe debits the disputed amount when it withdraws the funds and credits it
-          // back when they are reinstated (a won dispute). Each is one ledger entry, unique per dispute.
-          if (type === 'charge.dispute.funds_withdrawn') this.store.ledger(p.id, 'dispute', -amount, currency, String(obj.id), this.now());
-          if (type === 'charge.dispute.funds_reinstated') this.store.ledger(p.id, 'dispute_reversal', amount, currency, String(obj.id), this.now());
-          this.#queue('payment.disputed', { id: p.id, dispute: { id: String(obj.id), status: String(obj.status ?? ''), reason: String(obj.reason ?? ''), amount, currency, event: type } }, this.now());
-          this.audit?.record({ action: 'atc-payments.payment.disputed', actor: { type: 'provider', id: 'stripe' }, target: { type: 'payment', id: p.id }, meta: { event: type, eventId, reason: String(obj.reason ?? ''), status: String(obj.status ?? '') } });
-        });
-        r = { outcome: 'applied', paymentId: p.id, detail: `dispute ${String(obj.status ?? '')}` };
+        r = this.#applyDispute(p, obj, actor, Number(event.created) > 0 ? Number(event.created) * 1000 : PaymentStore.wholeSecond(this.now()));
       }
     } else if (type.startsWith('refund.') && obj.object === 'refund') {
       const a = this.#applyProviderRefund(obj, actor);
@@ -530,37 +766,76 @@ export class PaymentService {
   }
 
   /**
-   * Deliver due outbox events in `seq` order. Delivery stops at the first failure so a consumer never
-   * sees `payment.succeeded` before `payment.created`; the failed row is retried with backoff and the
-   * rows behind it wait for it (a dead row, past `OUTBOX_MAX_ATTEMPTS`, no longer blocks).
+   * Mirror a dispute event. Stripe delivers events in any order: one older than what is stored changes
+   * neither the status nor the deadline (in the same second, a closed dispute stays closed). The money
+   * side does not depend on order: a withdrawal or reinstatement is one ledger entry per dispute.
+   * @param {PaymentRow} p @param {any} dp @param {{ eventId: string, type: string }} source @param {number} at When Stripe created the event.
+   * @returns {{ outcome: 'applied'|'ignored', paymentId: string, detail: string }}
+   */
+  #applyDispute(p, dp, source, at) {
+    const id = String(dp.id);
+    const status = String(dp.status ?? '');
+    const amount = Number(dp.amount ?? 0);
+    const currency = String(dp.currency ?? p.currency);
+    const cur = this.store.dispute(id);
+    const closed = (/** @type {string} */ v) => PaymentService.CLOSED_DISPUTE.includes(v);
+    const stale = cur !== undefined && (at < cur.status_at || (at === cur.status_at && closed(cur.status) && !closed(status)));
+    const now = this.now();
+    return this.store.tx(() => {
+      if (!stale) this.store.upsertDispute({ id, paymentId: p.id, amount, currency, reason: String(dp.reason ?? ''), status, statusAt: at, dueBy: dp.evidence_details?.due_by ? Number(dp.evidence_details.due_by) * 1000 : null }, now);
+      let moved = false;
+      if (source.type === 'charge.dispute.funds_withdrawn') moved = this.store.ledger(p.id, 'dispute', -amount, currency, id, now);
+      if (source.type === 'charge.dispute.funds_reinstated') moved = this.store.ledger(p.id, 'dispute_reversal', amount, currency, id, now);
+      if (stale && !moved) return { outcome: 'ignored', paymentId: p.id, detail: `older than the stored dispute status ${cur.status}` };
+      const standing = stale ? cur.status : status;
+      this.#queue('payment.disputed', { id: p.id, dispute: { id, status: standing, reason: String(dp.reason ?? ''), amount, currency, event: source.type } }, now, p.id);
+      this.audit?.record({ action: 'atc-payments.payment.disputed', actor: { type: 'provider', id: 'stripe' }, target: { type: 'payment', id: p.id }, meta: { event: source.type, eventId: source.eventId, reason: String(dp.reason ?? ''), status: standing } });
+      return { outcome: 'applied', paymentId: p.id, detail: `dispute ${standing}` };
+    });
+  }
+
+  /**
+   * Deliver due outbox events. The events of one payment arrive in order: while one waits for its next
+   * attempt, the later ones of the same payment wait behind it, and those of other payments go on. A
+   * pass ends at the first failure, so an unreachable target costs one attempt per pass, not one per
+   * event. After `OUTBOX_MAX_ATTEMPTS` an event is dead: it blocks nothing, stays listed for
+   * `EVENT_RETENTION_DAYS` and can be requeued ({@link requeueDead}).
    * @param {import('../net/webhook-publisher.js').WebhookPublisher} publisher @param {number} [limit]
    */
   async publishDue(publisher, limit = 50) {
     let sent = 0;
-    for (const e of this.store.outboxDue(this.now(), this.config.limits.outboxMaxAttempts, limit)) {
+    for (const e of this.store.outboxDue(this.now(), limit)) {
       try {
         await publisher.publish(e);
         this.store.outboxSent(e.seq, this.now());
         sent++;
       } catch (err) {
-        const backoff = Math.min(600_000, 1_000 * 2 ** e.attempts);
+        const now = this.now();
         const error = err instanceof Error ? err.message : String(err);
-        this.store.outboxFailed(e.seq, this.now() + backoff, error);
-        if (e.attempts + 1 >= this.config.limits.outboxMaxAttempts) this.ops.publish('ops.payments.outbox_dead', { source: 'atc-payments', seq: e.seq, type: e.type, attempts: e.attempts + 1, error: error.slice(0, 300) });
+        const dead = e.attempts + 1 >= this.config.limits.outboxMaxAttempts;
+        this.store.outboxFailed(e.seq, now + Math.min(600_000, 1_000 * 2 ** e.attempts), error, dead ? now : null);
+        if (dead) this.ops.publish('ops.payments.outbox_dead', { source: 'atc-payments', seq: e.seq, type: e.type, attempts: e.attempts + 1, error: error.slice(0, 300) });
         break;
       }
     }
     return sent;
   }
 
-  /** Drop expired idempotency keys, old provider events and delivered outbox rows. */
+  /** Give dead outbox events a new set of attempts: the named ones, or all. Returns how many were dead. @param {{ seqs?: number[], all?: boolean }} o */
+  requeueDead({ seqs, all }) {
+    return this.store.outboxRequeue(all ? null : seqs ?? [], this.now());
+  }
+
+  /** Drop expired idempotency keys, old provider events, delivered and dead outbox rows, and orphans nobody has seen for as long. */
   maintain() {
     const now = this.now();
-    const days = this.config.limits.eventRetentionDays * 86_400_000;
+    const old = now - this.config.limits.eventRetentionDays * 86_400_000;
+    const expired = now - this.config.limits.idempotencyHours * 3_600_000;
     return {
-      idempotency: this.store.idemPrune(now - this.config.limits.idempotencyHours * 3_600_000),
-      events: this.store.eventsPrune(now - days),
-      outbox: this.store.outboxPrune(now - days),
+      idempotency: this.store.idemPrune(expired) + this.store.refundAttemptsPrune(expired),
+      events: this.store.eventsPrune(old),
+      outbox: this.store.outboxPrune(old),
+      orphans: this.store.orphansPrune(old),
     };
   }
 
@@ -568,7 +843,7 @@ export class PaymentService {
     return {
       provider: this.enabled ? 'stripe' : 'disabled', webhooks: this.config.stripe.webhookSecret ? 'enabled' : 'disabled', webhookOut: this.config.webhookOut ? 'enabled' : 'disabled',
       byStatus: this.store.byStatus(), volume24h: this.store.volume(this.now() - 86_400_000), balance: this.store.balance(),
-      outbox: this.store.outboxStats(this.config.limits.outboxMaxAttempts), currencies: this.config.limits.currencies,
+      outbox: this.store.outboxStats(), currencies: this.config.limits.currencies,
       disputes: this.store.disputeCounts(), customers: this.store.customerCount(), payouts: { count: this.store.payoutCount(), syncedAt: this.payoutsSyncedAt() },
       alerts: this.alertState(),
     };
@@ -605,7 +880,7 @@ export class PaymentService {
       }
       const after = /** @type {PaymentRow} */ (this.store.payment(p.id));
       // `automatic` = Stripe released an authorisation nobody captured within seven days.
-      this.#queue(`payment.${action}`, to === 'canceled' ? { ...this.#event(after), cancellationReason: intent.cancellation_reason ? String(intent.cancellation_reason) : null } : this.#event(after), now);
+      this.#queue(`payment.${action}`, to === 'canceled' ? { ...this.#event(after), cancellationReason: intent.cancellation_reason ? String(intent.cancellation_reason) : null } : this.#event(after), now, p.id);
       // A refund settled before the payment itself reached `succeeded` (webhooks out of order) was
       // recorded on its row but could not move the payment; it is applied now.
       if (to === 'succeeded') this.#rederiveRefunded(p.id, now);
@@ -629,7 +904,10 @@ export class PaymentService {
     const now = this.now();
     const inserted = !r;
     if (!r) {
-      const created = { id: PaymentService.#id('rf', now), payment_id: p.id, provider_id: String(re.id), status: /** @type {RefundStatus} */ ('pending'), amount: Number(re.amount), reason: re.reason ?? null, failure_reason: null, created_by: 'stripe', created_at: now, updated_at: now };
+      // A refund asked for here whose answer was lost keeps the id and the author it was asked with.
+      const named = String(re.metadata?.atc_refund_id ?? '');
+      const own = PaymentService.REFUND_ID.test(named) && !this.store.refund(named);
+      const created = { id: own ? named : PaymentService.deriveId('rf', String(re.id)), payment_id: p.id, provider_id: String(re.id), status: /** @type {RefundStatus} */ ('pending'), amount: Number(re.amount), reason: re.reason ?? null, failure_reason: null, created_by: (own && this.store.refundAttempt(named)?.created_by) || 'stripe', created_at: now, updated_at: now };
       this.store.insertRefund(created);
       r = created;
     }
@@ -646,10 +924,10 @@ export class PaymentService {
         this.store.ledger(p.id, 'refund', -refund.amount, cur.currency, refund.provider_id, now);
         if (PaymentState.can(cur.status, PaymentState.afterRefund(paid, refunded))) this.store.setRefunded(p.id, PaymentState.afterRefund(paid, refunded), refunded, now);
         const after = /** @type {PaymentRow} */ (this.store.payment(p.id));
-        this.#queue('refund.succeeded', { refund: { id: refund.id, amount: refund.amount, currency: cur.currency }, payment: this.#event(after) }, now);
-        if (after.status === 'refunded') this.#queue('payment.refunded', this.#event(after), now);
+        this.#queue('refund.succeeded', { refund: { id: refund.id, amount: refund.amount, currency: cur.currency }, payment: this.#event(after) }, now, p.id);
+        if (after.status === 'refunded') this.#queue('payment.refunded', this.#event(after), now, p.id);
       } else if (to !== 'pending') {
-        this.#queue(`refund.${to}`, { refund: { id: refund.id, amount: refund.amount, failureReason: re.failure_reason ?? null }, payment: { id: p.id } }, now);
+        this.#queue(`refund.${to}`, { refund: { id: refund.id, amount: refund.amount, failureReason: re.failure_reason ?? null }, payment: { id: p.id } }, now, p.id);
       }
       if (source) this.audit?.record({ action: `atc-payments.refund.${to}`, actor: { type: 'provider', id: 'stripe' }, target: { type: 'refund', id: refund.id }, meta: { payment: p.id, event: source.type, eventId: source.eventId } });
     });
@@ -670,15 +948,15 @@ export class PaymentService {
       this.store.setRefund(r.id, 'failed', String(re.failure_reason ?? 'failed'), now);
       this.store.ledger(p.id, 'refund_reversal', r.amount, p.currency, r.provider_id, now);
       this.#rederiveRefunded(p.id, now);
-      this.#queue('refund.failed', { refund: { id: r.id, amount: r.amount, failureReason: re.failure_reason ?? null }, payment: { id: p.id }, reversed: true }, now);
+      this.#queue('refund.failed', { refund: { id: r.id, amount: r.amount, failureReason: re.failure_reason ?? null }, payment: { id: p.id }, reversed: true }, now, p.id);
       if (source) this.audit?.record({ action: 'atc-payments.refund.reversed', actor: { type: 'provider', id: 'stripe' }, target: { type: 'refund', id: r.id }, meta: { payment: p.id, amount: r.amount, event: source.type, eventId: source.eventId } });
     });
     return { outcome: 'applied', paymentId: p.id, detail: 'settled refund failed later; ledger and payment reversed' };
   }
 
-  /** Queue an event for atc-webhook-out (inside the caller's transaction); nothing when it is not configured. @param {string} type @param {unknown} data @param {number} now */
-  #queue(type, data, now) {
-    if (this.config.webhookOut) this.store.outbox(type, data, now);
+  /** Queue an event for atc-webhook-out (inside the caller's transaction); nothing when it is not configured. @param {string} type @param {unknown} data @param {number} now @param {string|null} subject  The payment it is about: its events stay in order. */
+  #queue(type, data, now, subject) {
+    if (this.config.webhookOut) this.store.outbox(type, subject, data, now);
   }
 
   /** @param {PaymentRow} p */
@@ -740,13 +1018,15 @@ export class PaymentService {
     return this.stripe;
   }
 
-  /** Map provider failures: declines 402, other refusals 422, transient 502. @template T @param {() => Promise<T>} fn @returns {Promise<T>} */
+  /** Map provider failures: declines 402, a state Stripe refuses 409, a reused key 409, other refusals 422, transient 502. @template T @param {() => Promise<T>} fn @returns {Promise<T>} */
   async #call(fn) {
     try {
       return await fn();
     } catch (err) {
       if (!(err instanceof StripeError)) throw err;
       if (err.transient) throw new PaymentError('PROVIDER_ERROR', `payment provider failed: ${err.message}`, { providerStatus: err.status });
+      if (err.type === 'idempotency_error') throw new PaymentError('IDEMPOTENCY_MISMATCH', 'the provider has seen this Idempotency-Key with a different request');
+      if (err.code === 'payment_intent_unexpected_state') throw new PaymentError('INVALID_STATE', err.message, { providerCode: err.code });
       if (err.status === 402 || err.type === 'card_error') throw new PaymentError('PROVIDER_DECLINED', err.message, { providerCode: err.code });
       throw new PaymentError('PROVIDER_REJECTED', err.message, { providerStatus: err.status, providerCode: err.code });
     }
@@ -762,10 +1042,5 @@ export class PaymentService {
       if (typeof v !== 'string' || v.length > L.value) throw new PaymentError('INVALID_ARGUMENT', `metadata value of "${k}" must be a string up to ${L.value} characters`);
     }
     return /** @type {Record<string, string>} */ (Object.fromEntries(entries));
-  }
-
-  /** @param {string} prefix @param {number} now */
-  static #id(prefix, now) {
-    return `${prefix}_${now.toString(36)}${randomBytes(8).toString('hex')}`;
   }
 }

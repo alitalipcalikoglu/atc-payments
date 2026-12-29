@@ -22,6 +22,6 @@ test('live Stripe (test mode): the shapes the service depends on', { skip }, asy
   const cleared = await c.clearPersonalData(pi.id, ['atc_payment_id']);
   assert.equal(cleared.description === '' || cleared.description === null, true);
   assert.equal(cleared.metadata.atc_payment_id, undefined, 'an empty string unsets a metadata key');
-  const canceled = await c.cancelPaymentIntent(pi.id, `${idem}-cancel`);
+  const canceled = await c.cancelPaymentIntent(pi.id);
   assert.equal(canceled.status, 'canceled');
 });

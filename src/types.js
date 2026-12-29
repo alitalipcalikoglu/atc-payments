@@ -63,6 +63,7 @@
  * @property {string} created_by
  * @property {number} created_at
  * @property {number} updated_at
+ * @property {number|null} [anonymized_at]  When the personal data was removed.
  */
 
 /**
@@ -75,6 +76,7 @@
  * @property {string} created_by
  * @property {number} created_at
  * @property {number} updated_at
+ * @property {number|null} [anonymized_at]
  */
 
 /**
@@ -99,6 +101,7 @@
  * @property {string} currency
  * @property {string} reason           Stripe reason (fraudulent, product_not_received, …).
  * @property {string} status           Stripe status (needs_response, under_review, won, lost, …).
+ * @property {number} status_at        When Stripe last changed it (event time); an older event is ignored.
  * @property {number|null} evidence_due_by
  * @property {string} evidence         JSON of the text evidence last sent.
  * @property {number|null} submitted_at
@@ -120,6 +123,40 @@
  * @property {string} created_by
  * @property {number} created_at
  * @property {number} updated_at
+ */
+
+/**
+ * What a refund was first asked with, under its derived id.
+ * @typedef {{ id: string, payment_id: string, amount: number, reason: string|null, created_by: string, created_at: number }} RefundAttemptRow
+ */
+
+/**
+ * A PaymentIntent with this service's metadata and money on it, but no payment row.
+ * @typedef {object} OrphanRow
+ * @property {string} provider_id
+ * @property {string} payment_id       The id its metadata names.
+ * @property {string} status           Stripe status.
+ * @property {number} amount
+ * @property {string} currency
+ * @property {number} provider_created
+ * @property {number} sightings        Webhooks and listings that named it.
+ * @property {number} first_seen_at
+ * @property {number} last_seen_at
+ * @property {number|null} alerted_at
+ */
+
+/**
+ * @typedef {object} OutboxRow
+ * @property {number} seq
+ * @property {string} type
+ * @property {string|null} subject     Payment the event is about.
+ * @property {string} data             JSON.
+ * @property {number} created_at
+ * @property {number} attempts
+ * @property {number} next_at
+ * @property {number|null} sent_at
+ * @property {number|null} dead_at     When the last attempt failed.
+ * @property {string|null} last_error
  */
 
 /**

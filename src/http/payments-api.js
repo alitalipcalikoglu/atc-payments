@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
-import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { AuditClient, AuditMetrics } from '@atc-web/atc-service-core/audit';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
 import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
@@ -10,7 +10,6 @@ import { PaymentError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { Schemas } from './schemas.js';
 import { Views } from './views.js';
-import { AuditMetrics } from '../audit-metrics.js';
 
 /** @typedef {import('../config.js').Config} Config */
 /** @typedef {import('fastify').FastifyInstance} FastifyInstance */
@@ -192,7 +191,7 @@ export class PaymentsApi {
       const from = Date.parse(b.from);
       const to = Date.parse(b.to);
       if (!(from < to)) throw new PaymentError('INVALID_ARGUMENT', 'from must be before to');
-      return s.reconcile({ from, to, repair: b.repair === true, payouts: b.payouts === true });
+      return s.reconcile({ from, to, repair: b.repair === true, payouts: b.payouts === true, by: request.apiKey.id });
     });
 
     api.get('/payments/:id', { ...read, schema: { params: Schemas.paymentParams } }, async (request) => detail(pid(request)));
@@ -244,6 +243,16 @@ export class PaymentsApi {
       return { items: items.map(Views.event), nextCursor };
     });
 
+    // ---- events for atc-webhook-out that used up their attempts
+    api.get('/outbox/dead', { ...read, schema: { querystring: Schemas.deadQuery } }, async (request) => {
+      const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
+      const limit = q.limit ? Number(q.limit) : 50;
+      const rows = s.store.outboxDead(limit + 1, q.cursor ? Cursor.decode(q.cursor, ListCursors.isSeq).seq : undefined);
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ seq: last.seq }));
+      return { items: items.map(Views.deadEvent), nextCursor };
+    });
+    api.post('/outbox/dead/requeue', { config: { audit: AuditClient.route('atc-payments.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, ...write, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: s.requeueDead(/** @type {any} */ (request.body)) }));
+
     // ---- customers and saved payment methods
     const cid = (/** @type {FastifyRequest} */ r) => /** @type {{ id: string }} */ (r.params).id;
     const customerTarget = (/** @type {FastifyRequest} */ r) => ({ type: 'customer', id: cid(r) });
@@ -260,7 +269,11 @@ export class PaymentsApi {
       return { items: items.map(Views.customer), nextCursor };
     });
     api.get('/customers/:id', { ...read, schema: { params: Schemas.customerParams } }, async (request) => ({ customer: Views.customer(s.customer(cid(request))) }));
-    api.post('/customers/:id/setup-intents', { config: { audit: AuditClient.route('atc-payments.setupIntent.create', customerTarget, (_r, b) => ({ setupIntent: b?.setupIntent?.id })) }, ...write, schema: { params: Schemas.customerParams } }, async (request, reply) => {
+    api.post('/customers/:id/anonymize', { config: { audit: AuditClient.route('atc-payments.customer.anonymize', customerTarget, (_r, b) => ({ payments: b?.paymentsAnonymized, remaining: b?.remaining })) }, ...write, schema: { params: Schemas.customerParams } }, async (request) => {
+      const r = await s.anonymizeCustomer(cid(request), request.apiKey.id);
+      return { ...r, customer: Views.customer(r.customer) };
+    });
+    api.post('/customers/:id/setup-intents', { config: { audit: AuditClient.route('atc-payments.setup_intent.create', customerTarget, (_r, b) => ({ setupIntent: b?.setupIntent?.id })) }, ...write, schema: { params: Schemas.customerParams } }, async (request, reply) => {
       const id = cid(request);
       // Like the payment client secret: answered live, never kept in the replay store.
       const out = await s.idempotent(request.apiKey.id, idem(request), scoped(request, `setup:${id}`), {}, async (providerKey) => {
@@ -270,7 +283,7 @@ export class PaymentsApi {
       return send(reply, out);
     });
     api.get('/customers/:id/payment-methods', { ...read, schema: { params: Schemas.customerParams } }, async (request) => ({ items: (await s.paymentMethods(cid(request))).map(Views.paymentMethod), nextCursor: null }));
-    api.delete('/customers/:id/payment-methods/:pmId', { config: { audit: AuditClient.route('atc-payments.paymentMethod.detach', customerTarget, (r) => ({ paymentMethod: /** @type {any} */ (r.params).pmId })) }, ...write, schema: { params: Schemas.paymentMethodParams } }, async (request, reply) => {
+    api.delete('/customers/:id/payment-methods/:pmId', { config: { audit: AuditClient.route('atc-payments.payment_method.detach', customerTarget, (r) => ({ paymentMethod: /** @type {any} */ (r.params).pmId })) }, ...write, schema: { params: Schemas.paymentMethodParams } }, async (request, reply) => {
       await s.detachPaymentMethod(cid(request), /** @type {{ pmId: string }} */ (request.params).pmId);
       return reply.code(204).send();
     });
@@ -331,6 +344,9 @@ export class PaymentsApi {
         '# HELP payments_disputes_due_soon Open disputes whose evidence is due within DISPUTE_WARN_HOURS.',
         '# TYPE payments_disputes_due_soon gauge',
         `payments_disputes_due_soon ${st.alerts.disputesDueSoon}`,
+        '# HELP payments_orphan_intents Stripe intents of this service that hold or moved money without a payment here.',
+        '# TYPE payments_orphan_intents gauge',
+        `payments_orphan_intents ${st.alerts.orphanIntents}`,
         '# HELP payments_webhook_last_received_seconds Seconds since the last provider webhook; -1 when none was ever recorded.',
         '# TYPE payments_webhook_last_received_seconds gauge',
         `payments_webhook_last_received_seconds ${st.alerts.webhookLastReceivedSeconds ?? -1}`,

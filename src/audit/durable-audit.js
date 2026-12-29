@@ -19,6 +19,7 @@ export class DurableAudit {
    * @param {() => number} [o.now]
    */
   constructor({ AuditClient, target, store, retentionDays, now = Date.now }) {
+    this.AuditClient = AuditClient;
     this.store = store;
     this.now = now;
     this.client = new AuditClient({
@@ -36,13 +37,15 @@ export class DurableAudit {
   get stats() { return this.client.stats; }
   /** Rows written but not yet accepted by the audit service. */
   get backlog() { return this.enabled ? this.store.auditBacklog() : 0; }
+  /** Set while the audit service refuses this service. */
+  get refusal() { return this.client.refusal; }
   /** @param {any} l */
   set logger(l) { this.client.logger = l; }
 
   /** @param {import('@atc-web/atc-service-core/audit').AuditEvent} e */
   record(e) {
     if (!this.client.enabled) return false;
-    this.store.auditInsert(Ids.create('aud', this.now()), this.now(), JSON.stringify(e));
+    this.store.auditInsert(Ids.create('aud', this.now()), this.now(), JSON.stringify(this.AuditClient.clamp(e)));
     return true;
   }
 

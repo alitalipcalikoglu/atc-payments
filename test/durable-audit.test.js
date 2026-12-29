@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { AuditClient, AuditMetrics } from '@atc-web/atc-service-core/audit';
 import { DurableAudit } from '../src/audit/durable-audit.js';
 import { Database } from '../src/db.js';
 import { PaymentStore } from '../src/store/payment-store.js';
@@ -47,4 +47,21 @@ test('durable audit: drain delivers the whole backlog within its budget, close m
   await down.close();
   assert.deepEqual([calls, down.pendingCount()], [1, 1], 'close: one request, the row stays for the next start');
   db.close();
+});
+
+test('durable audit: a refused key keeps the rows and shows in the metrics; a malformed event neither throws nor blocks', async () => {
+  const store = new PaymentStore(new Database(':memory:'));
+  const audit = new DurableAudit({ AuditClient, target: { url: 'http://audit.test', apiKey: 'a'.repeat(40) }, store, retentionDays: 30 });
+  audit.logger = { warn() {}, error() {} };
+  /** @type {any} */ const cyclic = {};
+  cyclic.self = cyclic;
+  assert.equal(audit.record({ action: 'atc-payments.x', target: { type: 'payment', id: Object.create(null) }, meta: cyclic }), true);
+  audit.record({ action: 'atc-payments.y' });
+  audit.client.fetch = /** @type {any} */ (async () => new Response('{}', { status: 401 }));
+  await audit.flush();
+  assert.equal(audit.backlog, 2);
+  assert.ok(AuditMetrics.lines(audit).includes('audit_forward_refused_status 401'));
+  audit.client.fetch = /** @type {any} */ (async () => new Response('{}', { status: 201 }));
+  await audit.flush();
+  assert.deepEqual([audit.backlog, audit.stats.sent, audit.refusal], [0, 2, null]);
 });

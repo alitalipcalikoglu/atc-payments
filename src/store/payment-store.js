@@ -11,13 +11,21 @@ export class PaymentStore {
   /** Statuses in which evidence can still be changed or the dispute accepted. */
   static RESPONDABLE_DISPUTE = ['warning_needs_response', 'needs_response'];
 
+  /** Stripe statuses of an intent that holds, moves or moved money. */
+  static MONEY_INTENT = ['processing', 'requires_capture', 'succeeded'];
+
   /** @param {import('../db.js').Database} db */
   constructor(db) {
     const raw = db.raw;
     this.raw = raw;
     this.stmt = {
       payment: raw.prepare('SELECT * FROM payments WHERE id = ?'),
-      anonymize: raw.prepare("UPDATE payments SET customer_email = NULL, metadata = '{}', description = '', last_error = NULL, updated_at = ? WHERE id = ?"),
+      anonymize: raw.prepare("UPDATE payments SET customer_email = NULL, metadata = '{}', description = '', last_error = NULL, anonymized_at = ?, updated_at = ? WHERE id = ?"),
+      clearEvidence: raw.prepare("UPDATE disputes SET evidence = '{}' WHERE payment_id = ?"),
+      responsesNaming: raw.prepare('SELECT key_id, idem_key, response FROM idempotency WHERE response IS NOT NULL AND instr(response, ?) > 0'),
+      setResponse: raw.prepare('UPDATE idempotency SET response = ? WHERE key_id = ? AND idem_key = ?'),
+      outboxOf: raw.prepare('SELECT seq, data FROM outbox WHERE subject = ?'),
+      setOutboxData: raw.prepare('UPDATE outbox SET data = ? WHERE seq = ?'),
       inWindow: raw.prepare('SELECT * FROM payments WHERE created_at >= ? AND created_at < ? ORDER BY created_at, id LIMIT ?'),
       byProvider: raw.prepare('SELECT * FROM payments WHERE provider_id = ?'),
       insertPayment: raw.prepare(`INSERT INTO payments (id, provider_id, status, provider_status, amount, currency, description, customer_email, metadata, capture_method, customer_id, payment_method_id, created_by, created_at, updated_at)
@@ -28,12 +36,24 @@ export class PaymentStore {
       customer: raw.prepare('SELECT * FROM customers WHERE id = ?'),
       customerByProvider: raw.prepare('SELECT * FROM customers WHERE provider_id = ?'),
       insertCustomer: raw.prepare('INSERT INTO customers (id, provider_id, email, name, metadata, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+      anonymizeCustomer: raw.prepare("UPDATE customers SET email = NULL, name = NULL, metadata = '{}', anonymized_at = ?, updated_at = ? WHERE id = ?"),
+      customerPaymentsLeft: raw.prepare('SELECT id FROM payments WHERE customer_id = ? AND anonymized_at IS NULL ORDER BY created_at, id'),
       customerCount: raw.prepare('SELECT COUNT(*) AS n FROM customers'),
       setRefunded: raw.prepare('UPDATE payments SET status = ?, amount_refunded = ?, updated_at = ? WHERE id = ?'),
       refund: raw.prepare('SELECT * FROM refunds WHERE id = ?'),
       refundByProvider: raw.prepare('SELECT * FROM refunds WHERE provider_id = ?'),
       refundsOf: raw.prepare('SELECT * FROM refunds WHERE payment_id = ? ORDER BY created_at, id'),
       insertRefund: raw.prepare('INSERT INTO refunds (id, payment_id, provider_id, status, amount, reason, failure_reason, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+      refundAttempt: raw.prepare('SELECT * FROM refund_attempts WHERE id = ?'),
+      insertRefundAttempt: raw.prepare('INSERT INTO refund_attempts (id, payment_id, amount, reason, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+      refundAttemptsPrune: raw.prepare('DELETE FROM refund_attempts WHERE created_at < ?'),
+      orphan: raw.prepare('SELECT * FROM orphan_intents WHERE provider_id = ?'),
+      upsertOrphan: raw.prepare(`INSERT INTO orphan_intents (provider_id, payment_id, status, amount, currency, provider_created, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider_id) DO UPDATE SET status = excluded.status, sightings = sightings + 1, last_seen_at = excluded.last_seen_at`),
+      dropOrphan: raw.prepare('DELETE FROM orphan_intents WHERE provider_id = ?'),
+      orphansStanding: raw.prepare(`SELECT * FROM orphan_intents WHERE first_seen_at <= ? AND status IN (${PaymentStore.MONEY_INTENT.map((s) => `'${s}'`).join(', ')}) ORDER BY first_seen_at, provider_id`),
+      orphanAlerted: raw.prepare('UPDATE orphan_intents SET alerted_at = ? WHERE provider_id = ?'),
+      orphansPrune: raw.prepare('DELETE FROM orphan_intents WHERE last_seen_at < ?'),
       setRefund: raw.prepare('UPDATE refunds SET status = ?, failure_reason = ?, updated_at = ? WHERE id = ?'),
       pendingRefunded: raw.prepare("SELECT COALESCE(SUM(amount), 0) AS n FROM refunds WHERE payment_id = ? AND status = 'pending'"),
       ledgerInsert: raw.prepare('INSERT OR IGNORE INTO ledger (payment_id, kind, amount, currency, ref, at) VALUES (?, ?, ?, ?, ?, ?)'),
@@ -55,10 +75,10 @@ export class PaymentStore {
       lastEventAt: raw.prepare('SELECT MAX(received_at) AS t FROM provider_events'),
       dispute: raw.prepare('SELECT * FROM disputes WHERE id = ?'),
       disputesOf: raw.prepare('SELECT * FROM disputes WHERE payment_id = ? ORDER BY created_at, id'),
-      upsertDispute: raw.prepare(`INSERT INTO disputes (id, payment_id, amount, currency, reason, status, evidence_due_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET amount = excluded.amount, reason = excluded.reason, status = excluded.status, evidence_due_by = COALESCE(excluded.evidence_due_by, disputes.evidence_due_by), updated_at = excluded.updated_at`),
-      disputeEvidence: raw.prepare('UPDATE disputes SET evidence = ?, status = ?, submitted_at = ?, submitted_by = ?, updated_at = ? WHERE id = ?'),
-      disputeStatus: raw.prepare('UPDATE disputes SET status = ?, updated_at = ? WHERE id = ?'),
+      upsertDispute: raw.prepare(`INSERT INTO disputes (id, payment_id, amount, currency, reason, status, status_at, evidence_due_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET amount = excluded.amount, reason = excluded.reason, status = excluded.status, status_at = excluded.status_at, evidence_due_by = COALESCE(excluded.evidence_due_by, disputes.evidence_due_by), updated_at = excluded.updated_at`),
+      disputeEvidence: raw.prepare('UPDATE disputes SET evidence = ?, status = ?, status_at = ?, submitted_at = ?, submitted_by = ?, updated_at = ? WHERE id = ?'),
+      disputeStatus: raw.prepare('UPDATE disputes SET status = ?, status_at = ?, updated_at = ? WHERE id = ?'),
       disputeCounts: raw.prepare('SELECT status, COUNT(*) AS n FROM disputes GROUP BY status'),
       disputesDue: raw.prepare(`SELECT * FROM disputes WHERE status IN (${PaymentStore.RESPONDABLE_DISPUTE.map((s) => `'${s}'`).join(', ')}) AND evidence_due_by IS NOT NULL AND evidence_due_by <= ? AND due_warned_at IS NULL ORDER BY evidence_due_by`),
       disputesDueCount: raw.prepare(`SELECT COUNT(*) AS n FROM disputes WHERE status IN (${PaymentStore.RESPONDABLE_DISPUTE.map((s) => `'${s}'`).join(', ')}) AND evidence_due_by IS NOT NULL AND evidence_due_by <= ?`),
@@ -70,12 +90,17 @@ export class PaymentStore {
       payoutCount: raw.prepare('SELECT COUNT(*) AS n FROM payouts'),
       metaGet: raw.prepare('SELECT value FROM meta WHERE key = ?'),
       metaSet: raw.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
-      outboxInsert: raw.prepare('INSERT INTO outbox (type, data, created_at, next_at) VALUES (?, ?, ?, ?)'),
-      outboxDue: raw.prepare('SELECT * FROM outbox WHERE sent_at IS NULL AND next_at <= ? AND attempts < ? ORDER BY seq LIMIT ?'),
+      outboxInsert: raw.prepare('INSERT INTO outbox (type, subject, data, created_at, next_at) VALUES (?, ?, ?, ?, ?)'),
+      outboxDue: raw.prepare(`SELECT * FROM outbox AS o WHERE sent_at IS NULL AND dead_at IS NULL AND next_at <= ?
+        AND (subject IS NULL OR NOT EXISTS (SELECT 1 FROM outbox AS e WHERE e.subject = o.subject AND e.seq < o.seq AND e.sent_at IS NULL AND e.dead_at IS NULL AND e.next_at > ?))
+        ORDER BY seq LIMIT ?`),
       outboxSent: raw.prepare('UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE seq = ?'),
-      outboxFailed: raw.prepare('UPDATE outbox SET attempts = attempts + 1, next_at = ?, last_error = ? WHERE seq = ?'),
-      outboxStats: raw.prepare('SELECT SUM(CASE WHEN sent_at IS NULL AND attempts < ? THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN sent_at IS NULL AND attempts >= ? THEN 1 ELSE 0 END) AS dead FROM outbox'),
-      outboxPrune: raw.prepare('DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?'),
+      outboxFailed: raw.prepare('UPDATE outbox SET attempts = attempts + 1, next_at = ?, last_error = ?, dead_at = ? WHERE seq = ?'),
+      outboxStats: raw.prepare('SELECT SUM(CASE WHEN sent_at IS NULL AND dead_at IS NULL THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN dead_at IS NOT NULL THEN 1 ELSE 0 END) AS dead FROM outbox'),
+      outboxPrune: raw.prepare('DELETE FROM outbox WHERE sent_at < ? OR dead_at < ?'),
+      outboxDead: raw.prepare('SELECT * FROM outbox WHERE dead_at IS NOT NULL AND seq < ? ORDER BY seq DESC LIMIT ?'),
+      outboxRequeue: raw.prepare('UPDATE outbox SET dead_at = NULL, attempts = 0, next_at = ? WHERE dead_at IS NOT NULL AND seq = ?'),
+      outboxRequeueAll: raw.prepare('UPDATE outbox SET dead_at = NULL, attempts = 0, next_at = ? WHERE dead_at IS NOT NULL'),
       auditInsert: raw.prepare('INSERT INTO audit_outbox (id, at, payload) VALUES (?, ?, ?)'),
       auditPending: raw.prepare('SELECT id, at, payload FROM audit_outbox WHERE sent_at IS NULL ORDER BY at LIMIT ?'),
       auditSent: raw.prepare('UPDATE audit_outbox SET sent_at = ? WHERE id = ?'),
@@ -85,6 +110,9 @@ export class PaymentStore {
       volume: raw.prepare("SELECT currency, COUNT(*) AS n, SUM(amount) AS amount FROM payments WHERE created_at >= ? AND status IN ('succeeded', 'partially_refunded', 'refunded') GROUP BY currency ORDER BY currency"),
     };
   }
+
+  /** Stripe's event times are whole seconds; ours are cut to compare with them. @param {number} ms */
+  static wholeSecond(ms) { return Math.floor(ms / 1000) * 1000; }
 
   /** Run `fn` in one write transaction. @template T @param {() => T} fn @returns {T} */
   tx(fn) {
@@ -101,9 +129,47 @@ export class PaymentStore {
 
   /** @param {string} id @returns {PaymentRow|undefined} */
   payment(id) { return /** @type {any} */ (this.stmt.payment.get(id)); }
-  /** @param {string} providerId @returns {PaymentRow|undefined} */
-  /** @param {string} id @param {number} now */
-  anonymize(id, now) { this.stmt.anonymize.run(now, id); }
+  /**
+   * Clear the person from a payment and from every local copy of it: dispute evidence, stored
+   * idempotency answers and outbox rows. Inside the caller's transaction.
+   * @param {string} id @param {number} now
+   */
+  anonymize(id, now) {
+    this.stmt.anonymize.run(now, now, id);
+    this.stmt.clearEvidence.run(id);
+    this.#scrubResponses(id, (body) => {
+      if (body.payment?.id !== id) return false;
+      Object.assign(body.payment, { customerEmail: null, description: '', metadata: {}, lastError: null });
+      for (const d of Array.isArray(body.disputes) ? body.disputes : []) d.evidence = {};
+      return true;
+    });
+    for (const row of this.stmt.outboxOf.all(id)) {
+      const data = JSON.parse(String(row.data));
+      for (const part of [data, data.payment]) if (part?.metadata) part.metadata = {};
+      this.stmt.setOutboxData.run(JSON.stringify(data), row.seq);
+    }
+  }
+
+  /** Clear the person from a customer and from the stored answers naming it. Inside the caller's transaction. @param {string} id @param {number} now */
+  anonymizeCustomer(id, now) {
+    this.stmt.anonymizeCustomer.run(now, now, id);
+    this.#scrubResponses(id, (body) => {
+      if (body.customer?.id !== id) return false;
+      Object.assign(body.customer, { email: null, name: null, metadata: {} });
+      return true;
+    });
+  }
+
+  /** @param {string} id @param {(body: any) => boolean} scrub  Changes the parsed answer; false = not about `id`. */
+  #scrubResponses(id, scrub) {
+    for (const row of this.stmt.responsesNaming.all(id)) {
+      const body = JSON.parse(String(row.response));
+      if (scrub(body)) this.stmt.setResponse.run(JSON.stringify(body), row.key_id, row.idem_key);
+    }
+  }
+
+  /** Payments of a customer that still carry personal data, oldest first. @param {string} customerId @returns {string[]} */
+  customerPaymentsLeft(customerId) { return this.stmt.customerPaymentsLeft.all(customerId).map((r) => String(r.id)); }
 
   /** @param {number} from @param {number} to @param {number} limit @returns {PaymentRow[]} */
   inWindow(from, to, limit) { return /** @type {any} */ (this.stmt.inWindow.all(from, to, limit)); }
@@ -145,12 +211,12 @@ export class PaymentStore {
   dispute(id) { return /** @type {any} */ (this.stmt.dispute.get(id)); }
   /** @param {string} paymentId @returns {import('../types.js').DisputeRow[]} */
   disputesOf(paymentId) { return /** @type {any} */ (this.stmt.disputesOf.all(paymentId)); }
-  /** @param {{ id: string, paymentId: string, amount: number, currency: string, reason: string, status: string, dueBy: number|null }} d @param {number} now */
-  upsertDispute(d, now) { this.stmt.upsertDispute.run(d.id, d.paymentId, d.amount, d.currency, d.reason, d.status, d.dueBy, now, now); }
+  /** @param {{ id: string, paymentId: string, amount: number, currency: string, reason: string, status: string, statusAt: number, dueBy: number|null }} d @param {number} now */
+  upsertDispute(d, now) { this.stmt.upsertDispute.run(d.id, d.paymentId, d.amount, d.currency, d.reason, d.status, d.statusAt, d.dueBy, now, now); }
   /** @param {string} id @param {string} evidence @param {string} status @param {number|null} submittedAt @param {string|null} by @param {number} now */
-  disputeEvidence(id, evidence, status, submittedAt, by, now) { this.stmt.disputeEvidence.run(evidence, status, submittedAt, by, now, id); }
+  disputeEvidence(id, evidence, status, submittedAt, by, now) { this.stmt.disputeEvidence.run(evidence, status, PaymentStore.wholeSecond(now), submittedAt, by, now, id); }
   /** @param {string} id @param {string} status @param {number} now */
-  disputeStatus(id, status, now) { this.stmt.disputeStatus.run(status, now, id); }
+  disputeStatus(id, status, now) { this.stmt.disputeStatus.run(status, PaymentStore.wholeSecond(now), now, id); }
   /** @returns {Record<string, number>} */
   disputeCounts() { return Object.fromEntries(this.stmt.disputeCounts.all().map((r) => [String(r.status), Number(r.n)])); }
   /** Open disputes whose evidence is due by `until` and that have not been warned about. @param {number} until @returns {import('../types.js').DisputeRow[]} */
@@ -195,6 +261,26 @@ export class PaymentStore {
   refundsOf(paymentId) { return /** @type {any} */ (this.stmt.refundsOf.all(paymentId)); }
   /** @param {RefundRow} r */
   insertRefund(r) { this.stmt.insertRefund.run(r.id, r.payment_id, r.provider_id, r.status, r.amount, r.reason, r.failure_reason, r.created_by, r.created_at, r.updated_at); }
+  /** @param {string} id @returns {import('../types.js').RefundAttemptRow|undefined} */
+  refundAttempt(id) { return /** @type {any} */ (this.stmt.refundAttempt.get(id)); }
+  /** @param {import('../types.js').RefundAttemptRow} a */
+  insertRefundAttempt(a) { this.stmt.insertRefundAttempt.run(a.id, a.payment_id, a.amount, a.reason, a.created_by, a.created_at); }
+  /** @param {number} cutoff */
+  refundAttemptsPrune(cutoff) { return Number(this.stmt.refundAttemptsPrune.run(cutoff).changes); }
+
+  /** @param {string} providerId @returns {import('../types.js').OrphanRow|undefined} */
+  orphan(providerId) { return /** @type {any} */ (this.stmt.orphan.get(providerId)); }
+  /** @param {{ providerId: string, paymentId: string, status: string, amount: number, currency: string, created: number }} o @param {number} now */
+  upsertOrphan(o, now) { this.stmt.upsertOrphan.run(o.providerId, o.paymentId, o.status, o.amount, o.currency, o.created, now, now); }
+  /** @param {string} providerId */
+  dropOrphan(providerId) { this.stmt.dropOrphan.run(providerId); }
+  /** Orphans that hold or moved money and were first seen at or before `seenBy`. @param {number} seenBy @returns {import('../types.js').OrphanRow[]} */
+  orphansStanding(seenBy) { return /** @type {any} */ (this.stmt.orphansStanding.all(seenBy)); }
+  /** @param {string} providerId @param {number} now */
+  orphanAlerted(providerId, now) { this.stmt.orphanAlerted.run(now, providerId); }
+  /** @param {number} cutoff */
+  orphansPrune(cutoff) { return Number(this.stmt.orphansPrune.run(cutoff).changes); }
+
   /** @param {string} id @param {string} status @param {string|null} failure @param {number} now */
   setRefund(id, status, failure, now) { this.stmt.setRefund.run(status, failure, now, id); }
   /** @param {string} paymentId */
@@ -227,7 +313,6 @@ export class PaymentStore {
   eventSeen(id) { return this.stmt.eventSeen.get(id) !== undefined; }
   /** @param {string} id @param {string} type @param {string|null} paymentId @param {'applied'|'ignored'|'unknown'} outcome @param {string|null} detail @param {number} now */
   eventInsert(id, type, paymentId, outcome, detail, now) { this.stmt.eventInsert.run(id, type, paymentId, outcome, detail, now); }
-  /** @param {number} limit */
   /** Newest first; `before` is the (received_at, id) of the previous page's last row. @param {number} limit @param {[number, string]} [before] */
   events(limit, before = [Number.MAX_SAFE_INTEGER, '']) { return this.stmt.eventsPage.all(before[0], before[1], limit); }
   /** @param {number} cutoff */
@@ -235,18 +320,24 @@ export class PaymentStore {
   /** When the last provider webhook was recorded, or null when none ever was (retention can also empty this). */
   lastEventAt() { const t = this.stmt.lastEventAt.get()?.t; return t === null || t === undefined ? null : Number(t); }
 
-  /** @param {string} type @param {unknown} data @param {number} now */
-  outbox(type, data, now) { this.stmt.outboxInsert.run(type, JSON.stringify(data), now, now); }
-  /** @param {number} now @param {number} maxAttempts @param {number} limit @returns {{ seq: number, type: string, data: string, attempts: number }[]} */
-  outboxDue(now, maxAttempts, limit) { return /** @type {any} */ (this.stmt.outboxDue.all(now, maxAttempts, limit)); }
+  /** @param {string} type @param {string|null} subject The payment the event is about: its events are delivered in order. @param {unknown} data @param {number} now */
+  outbox(type, subject, data, now) { this.stmt.outboxInsert.run(type, subject, JSON.stringify(data), now, now); }
+  /** Events to deliver now; one waits while an earlier event of the same subject is in backoff. @param {number} now @param {number} limit @returns {import('../types.js').OutboxRow[]} */
+  outboxDue(now, limit) { return /** @type {any} */ (this.stmt.outboxDue.all(now, now, limit)); }
   /** @param {number} seq @param {number} now */
   outboxSent(seq, now) { this.stmt.outboxSent.run(now, seq); }
-  /** @param {number} seq @param {number} next @param {string} error */
-  outboxFailed(seq, next, error) { this.stmt.outboxFailed.run(next, error.slice(0, 500), seq); }
-  /** @param {number} maxAttempts */
-  outboxStats(maxAttempts) { const r = this.stmt.outboxStats.get(maxAttempts, maxAttempts); return { pending: Number(r?.pending ?? 0), dead: Number(r?.dead ?? 0) }; }
-  /** @param {number} cutoff */
-  outboxPrune(cutoff) { return Number(this.stmt.outboxPrune.run(cutoff).changes); }
+  /** @param {number} seq @param {number} next @param {string} error @param {number|null} deadAt Set when this was the last attempt. */
+  outboxFailed(seq, next, error, deadAt) { this.stmt.outboxFailed.run(next, error.slice(0, 500), deadAt, seq); }
+  /** Dead events, newest first. @param {number} limit @param {number} [before] seq of the previous page's last row. @returns {import('../types.js').OutboxRow[]} */
+  outboxDead(limit, before = Number.MAX_SAFE_INTEGER) { return /** @type {any} */ (this.stmt.outboxDead.all(before, limit)); }
+  /** Give dead events a new set of attempts; `null` = every one. Returns how many were dead. @param {number[]|null} seqs @param {number} now */
+  outboxRequeue(seqs, now) {
+    if (seqs === null) return Number(this.stmt.outboxRequeueAll.run(now).changes);
+    return this.tx(() => seqs.reduce((n, seq) => n + Number(this.stmt.outboxRequeue.run(now, seq).changes), 0));
+  }
+  outboxStats() { const r = this.stmt.outboxStats.get(); return { pending: Number(r?.pending ?? 0), dead: Number(r?.dead ?? 0) }; }
+  /** Delivered and dead events older than the cutoff. @param {number} cutoff */
+  outboxPrune(cutoff) { return Number(this.stmt.outboxPrune.run(cutoff, cutoff).changes); }
 
   /** @param {string} id @param {number} at @param {string} payload */
   auditInsert(id, at, payload) { this.stmt.auditInsert.run(id, at, payload); }

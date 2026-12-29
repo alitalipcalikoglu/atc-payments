@@ -35,9 +35,10 @@ export class Config {
   }
 
   /**
-   * Force-exit budget of a graceful shutdown. The longest request is a reconciliation: it stops
-   * starting payments after `reconcileBudgetMs` but the pair of Stripe calls already running may take
-   * `2 * STRIPE_TIMEOUT_MS` more; an outbox delivery in flight adds `WEBHOOK_OUT_TIMEOUT_MS`; then the
+   * Force-exit budget of a graceful shutdown. The longest requests are a reconciliation, a
+   * sync and a customer anonymization, whose Stripe calls together end within `reconcileBudgetMs`, and
+   * a create or a refund retry, two or three Stripe calls of `STRIPE_TIMEOUT_MS` each: the budget plus
+   * two timeouts covers either; an outbox delivery in flight adds `WEBHOOK_OUT_TIMEOUT_MS`; then the
    * audit drain budget and a margin for the close calls. PM2's `kill_timeout` must exceed it. The
    * payout sync (one Stripe call, at most `STRIPE_TIMEOUT_MS`) and the alerts pass (local only) run
    * inside that window, so they add nothing to it.

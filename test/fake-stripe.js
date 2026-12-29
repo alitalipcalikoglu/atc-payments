@@ -6,7 +6,9 @@ import { StripeSignature } from '../src/net/stripe-signature.js';
  * A local stand-in for the parts of the Stripe API this service uses: payment intents (create,
  * retrieve, cancel, capture, off-session confirm), customers, setup intents and payment methods,
  * refunds, disputes, payouts and the balance, idempotency keys, bearer auth, Stripe-shaped errors,
- * and signed webhook events. Tests never talk to the real Stripe and never need real keys.
+ * and signed webhook events. An idempotency key behaves as Stripe documents it: one namespace for all
+ * endpoints, the first answer (a 500 included) replayed as it was then, and `400 idempotency_error`
+ * when the key comes back with another endpoint or other parameters. Tests never talk to the real Stripe and never need real keys.
  *
  * Standalone (manual checks): `node test/fake-stripe.js 12111` prints the key and signing secret;
  * `POST /_fake/payment_intents/<id>` with `status=succeeded` moves an intent and answers the event.
@@ -24,10 +26,14 @@ export class FakeStripe {
     /** @type {Map<string, any>} */ this.setupIntents = new Map();
     /** @type {any[]} */ this.payouts = [];
     /** @type {{ available: { amount: number, currency: string }[], pending: { amount: number, currency: string }[] }} */ this.balance = { available: [], pending: [] };
-    /** @type {Map<string, { status: number, body: any }>} */ this.idempotency = new Map();
+    /** @type {Map<string, { request: string, status: number, body: string }>} */ this.idempotency = new Map();
     /** @type {{ method: string, path: string, idempotencyKey: string|null, params: Record<string, string> }[]} */ this.requests = [];
-    /** Answer the next N requests with this status (transient-failure tests). */
+    /** Answer the next N requests with this status (transient-failure tests); `remember` keeps the answer under the key, as Stripe does once a request has started. @type {{ count: number, status: number, remember?: boolean }} */
     this.failNext = { count: 0, status: 500 };
+    /** Carry out the next N writes and cut the connection instead of answering (lost-response tests). */
+    this.dropNext = 0;
+    /** Wait this long before every answer (budget tests). */
+    this.delayMs = 0;
     this.server = createServer((req, res) => this.#handle(req, res));
     this.url = '';
   }
@@ -112,9 +118,9 @@ export class FakeStripe {
     return header.replace(/v1=([0-9a-f])/, (_m, c) => `v1=${c === '0' ? '1' : '0'}`);
   }
 
-  /** A signed event delivery. @param {string} type @param {any} object @param {{ secret?: string, t?: number }} [o] */
+  /** A signed event delivery. @param {string} type @param {any} object @param {{ secret?: string, t?: number, created?: number }} [o] `created`: when Stripe made the event (seconds). */
   event(type, object, o = {}) {
-    const body = JSON.stringify({ id: `evt_${randomBytes(12).toString('hex')}`, object: 'event', type, created: Math.floor(Date.now() / 1000), data: { object: structuredClone(object) } });
+    const body = JSON.stringify({ id: `evt_${randomBytes(12).toString('hex')}`, object: 'event', type, created: o.created ?? Math.floor(Date.now() / 1000), data: { object: structuredClone(object) } });
     const t = o.t ?? Math.floor(Date.now() / 1000);
     return { body, signature: StripeSignature.header(body, o.secret ?? FakeStripe.WEBHOOK_SECRET, t) };
   }
@@ -124,7 +130,11 @@ export class FakeStripe {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
-      const send = (/** @type {number} */ status, /** @type {any} */ body) => { res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body)); };
+      const answer = (/** @type {number} */ status, /** @type {string} */ text, /** @type {Record<string, string>} */ extra = {}) => {
+        if (req.method === 'POST' && this.dropNext > 0) { this.dropNext--; req.socket.destroy(); return; }
+        setTimeout(() => { res.writeHead(status, { 'content-type': 'application/json', ...extra }).end(text); }, this.delayMs);
+      };
+      const send = (/** @type {number} */ status, /** @type {any} */ body) => answer(status, JSON.stringify(body));
       const fail = (/** @type {number} */ status, /** @type {string} */ type, /** @type {string} */ message, /** @type {string} */ code = '') => send(status, { error: { type, message, code } });
       const params = Object.fromEntries(new URLSearchParams(raw));
       const path = String(req.url).split('?')[0];
@@ -138,17 +148,26 @@ export class FakeStripe {
         if (!pi) return fail(404, 'invalid_request_error', 'no such intent');
         return send(200, JSON.parse(this.transition(pi.id, params.status, { error: params.error }).body));
       }
-      if (this.failNext.count > 0) { this.failNext.count--; return fail(this.failNext.status, 'api_error', 'Something went wrong on our end'); }
-      const replay = key ? this.idempotency.get(`${req.method} ${path} ${key}`) : undefined;
-      if (replay) return send(replay.status, replay.body);
-      const remember = (/** @type {number} */ status, /** @type {any} */ body) => { if (key) this.idempotency.set(`${req.method} ${path} ${key}`, { status, body }); send(status, body); };
+      if (this.failNext.count > 0) { this.failNext.count--; const body = { error: { type: 'api_error', message: 'Something went wrong on our end', code: '' } }; if (key && this.failNext.remember) this.idempotency.set(key, { request: `${req.method} ${path} ${raw}`, status: this.failNext.status, body: JSON.stringify(body) }); return send(this.failNext.status, body); }
+      const replay = key ? this.idempotency.get(key) : undefined;
+      if (replay && replay.request !== `${req.method} ${path} ${raw}`) return fail(400, 'idempotency_error', `Keys for idempotent requests can only be used with the same parameters they were first used with. Try using a key other than '${key}' if you meant to execute a different request.`);
+      if (replay) return answer(replay.status, replay.body, { 'idempotent-replayed': 'true' });
+      // Kept as text: the answer of that moment, whatever happens to the object later.
+      const remember = (/** @type {number} */ status, /** @type {any} */ body) => { if (key) this.idempotency.set(key, { request: `${req.method} ${path} ${raw}`, status, body: JSON.stringify(body) }); send(status, body); };
       const metadata = Object.fromEntries(Object.entries(params).filter(([k]) => k.startsWith('metadata[')).map(([k, v]) => [k.slice(9, -1), v]));
 
+      if (req.method === 'GET' && path === '/v1/payment_intents') {
+        const q = new URL(String(req.url), 'http://x').searchParams;
+        const all = [...this.intents.values()].filter((pi) => pi.created >= Number(q.get('created[gte]') ?? 0) && pi.created < Number(q.get('created[lt]') ?? Infinity)).reverse();
+        const start = q.get('starting_after') ? all.findIndex((pi) => pi.id === q.get('starting_after')) + 1 : 0;
+        const limit = Number(q.get('limit') ?? 10);
+        return send(200, { object: 'list', url: path, data: all.slice(start, start + limit), has_more: start + limit < all.length });
+      }
       if (req.method === 'POST' && path === '/v1/payment_intents') {
         if (!params.amount || !params.currency) return fail(400, 'invalid_request_error', 'Missing required param: amount.', 'parameter_missing');
         if (params.amount === '402') return remember(402, { error: { type: 'card_error', message: 'Your card was declined.', code: 'card_declined', decline_code: 'generic_decline' } });
         const id = `pi_${randomBytes(12).toString('hex')}`;
-        const pi = { id, object: 'payment_intent', amount: Number(params.amount), currency: params.currency, status: 'requires_payment_method', client_secret: `${id}_secret_${randomBytes(8).toString('hex')}`, description: params.description ?? null, receipt_email: params.receipt_email ?? null, metadata, last_payment_error: null, latest_charge: /** @type {string|null} */ (null),
+        const pi = { id, object: 'payment_intent', created: Math.floor(Date.now() / 1000), amount: Number(params.amount), currency: params.currency, status: 'requires_payment_method', client_secret: `${id}_secret_${randomBytes(8).toString('hex')}`, description: params.description ?? null, receipt_email: params.receipt_email ?? null, metadata, last_payment_error: null, latest_charge: /** @type {string|null} */ (null),
           capture_method: params.capture_method === 'manual' ? 'manual' : 'automatic', customer: params.customer ?? null, payment_method: params.payment_method ?? null, amount_received: 0, amount_capturable: 0, cancellation_reason: /** @type {string|null} */ (null) };
         if (params.customer && !this.customers.has(params.customer)) return fail(400, 'invalid_request_error', `No such customer: '${params.customer}'`, 'resource_missing');
         if (params.confirm === 'true') {
@@ -194,6 +213,13 @@ export class FakeStripe {
         return remember(200, cus);
       }
       const customer = /^\/v1\/customers\/([^/]+)(\/payment_methods)?$/.exec(path);
+      if (customer && req.method === 'POST' && !customer[2]) {
+        const cus = this.customers.get(customer[1]);
+        if (!cus) return fail(404, 'invalid_request_error', `No such customer: '${customer[1]}'`, 'resource_missing');
+        for (const k of ['email', 'name']) if (k in params) cus[k] = params[k] || null;
+        for (const [k, v] of Object.entries(metadata)) { if (v === '') delete cus.metadata[k]; else cus.metadata[k] = v; }
+        return remember(200, cus);
+      }
       if (customer && req.method === 'GET') {
         const cus = this.customers.get(customer[1]);
         if (!cus) return fail(404, 'invalid_request_error', `No such customer: '${customer[1]}'`, 'resource_missing');

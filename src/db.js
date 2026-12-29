@@ -194,5 +194,46 @@ export class Database extends CoreDatabase {
     -- Small operational state: when payouts were last synced, when the webhook-silence alert last fired.
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `,
+    `
+    -- Outbox: events keep their order per subject (the payment they are about), not globally, and one
+    -- that used up its attempts is marked dead: listed, requeued or pruned, never retried by itself.
+    ALTER TABLE outbox ADD COLUMN subject TEXT;
+    ALTER TABLE outbox ADD COLUMN dead_at INTEGER;
+    UPDATE outbox SET subject = COALESCE(json_extract(data, '$.payment.id'), json_extract(data, '$.id'));
+    CREATE INDEX outbox_subject ON outbox (subject, seq) WHERE sent_at IS NULL AND dead_at IS NULL;
+    CREATE INDEX outbox_dead ON outbox (seq) WHERE dead_at IS NOT NULL;
+
+    -- When the provider last changed the dispute: an older webhook arriving late changes nothing.
+    ALTER TABLE disputes ADD COLUMN status_at INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE payments ADD COLUMN anonymized_at INTEGER;
+    ALTER TABLE customers ADD COLUMN anonymized_at INTEGER;
+
+    -- The parameters a refund was first asked with, written before Stripe is called, so a retry under
+    -- the same key sends exactly the same request.
+    CREATE TABLE refund_attempts (
+      id         TEXT PRIMARY KEY,
+      payment_id TEXT NOT NULL REFERENCES payments(id),
+      amount     INTEGER NOT NULL,
+      reason     TEXT,
+      created_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    -- PaymentIntents that carry this service's metadata and move money but have no payment row
+    -- (the service stopped between Stripe's answer and its own write).
+    CREATE TABLE orphan_intents (
+      provider_id      TEXT PRIMARY KEY,
+      payment_id       TEXT NOT NULL,
+      status           TEXT NOT NULL,
+      amount           INTEGER NOT NULL,
+      currency         TEXT NOT NULL,
+      provider_created INTEGER NOT NULL,
+      sightings        INTEGER NOT NULL DEFAULT 1,
+      first_seen_at    INTEGER NOT NULL,
+      last_seen_at     INTEGER NOT NULL,
+      alerted_at       INTEGER
+    );
+    `,
   ];
 }

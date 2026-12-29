@@ -1,6 +1,6 @@
 # Alerts
 
-Two things an operator must not learn too late: a dispute whose evidence deadline is close, and a Stripe webhook endpoint that stopped delivering. Both are checked every minute by the service itself and reach you three ways: an outbox event for atc-webhook-out, an `ops.*` event to the alert hub (atc-status, which e-mails and lists it) and a metric.
+Three things an operator must not learn too late: a dispute whose evidence deadline is close, a Stripe webhook endpoint that stopped delivering, and money Stripe took that this service has no payment for. All are checked every minute by the service itself and reach you three ways: an outbox event for atc-webhook-out, an `ops.*` event to the alert hub (atc-status, which e-mails and lists it) and a metric.
 
 ## Dispute evidence due
 
@@ -26,13 +26,26 @@ Payments only move when Stripe's webhooks arrive. If the endpoint URL, the gatew
 
 The next webhook re-arms the alert, so a second outage alerts again. A quiet shop (no payments created) never alerts, however long the silence; a `pending` payment that never moves is the other symptom, `POST …/sync` is the repair.
 
+## Money without a payment
+
+If the service stops between Stripe's answer and its own write, the payment row is missing. Usually the caller retries with the same `Idempotency-Key` and gets it. If nobody retries and the customer pays (or an off-session charge had already gone through), Stripe holds money nobody here knows about: an *orphan*. Its webhooks are recorded as `unknown` in `/v1/provider-events`, and when it still has no payment five minutes after it was first seen, once per intent:
+
+| Channel | What |
+|---|---|
+| outbox | `payment.orphaned` with `providerId`, `paymentId` (the id its metadata names), `status`, `amount`, `currency`, `createdAt` |
+| ops | `ops.payments.orphan_intent`, same data |
+| metric | `payments_orphan_intents` |
+
+Repair it with a reconciliation over that time ([Finding and cleaning up payments](search-anonymize-reconcile.md#reconcile-with-stripe)): `"repair": true` creates the payment from what Stripe has. Only intents carrying this service's metadata count, and only once they hold or moved money (`processing`, `requires_capture`, `succeeded`); an unpaid intent without a row is harmless.
+
 ```promql
+payments_orphan_intents > 0
 payments_webhook_last_received_seconds > 3600 and increase(payments_total{status="pending"}[1h]) > 0
 payments_disputes_due_soon > 0
 ```
 
 ## Pitfalls
 
-- Both alerts are once-per-condition on purpose; the metrics are the continuous signal. Page on the metrics, use the events to notify people.
+- All alerts are once-per-condition on purpose; the metrics are the continuous signal. Page on the metrics, use the events to notify people.
 - The `ops.*` path is best effort (in-memory publisher); the outbox event is durable and ordered with the payment events.
 - Retention (`EVENT_RETENTION_DAYS`) removes old provider events; after a long quiet period `lastWebhookAt` can be null again. That is still "no webhook in the window", which is what the alert asks.

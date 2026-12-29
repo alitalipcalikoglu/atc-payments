@@ -56,4 +56,5 @@ The method can no longer be charged; past payments keep their `paymentMethodId`.
 
 - A customer with `metadata.userId` is the normal link to your own user record; the service does not know your users.
 - Off-session charges can fail with `authentication_required` when the bank insists on 3-D Secure; Stripe answers a decline. Fall back to an on-session payment (create without `paymentMethodId`, confirm in the browser).
+- To forget a person, `POST /v1/customers/:id/anonymize` ([Finding and cleaning up payments](search-anonymize-reconcile.md#remove-the-person-from-a-customer)).
 - Deleting the Customer at Stripe is a dashboard action; the row here stays and further charges answer `422 PROVIDER_REJECTED`.
