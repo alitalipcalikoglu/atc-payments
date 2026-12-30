@@ -1,5 +1,5 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
-import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustProxyHops } from '@atc-web/atc-service-core/config';
+import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 /** @typedef {import('./types.js').KeyRole} KeyRole */
@@ -18,7 +18,7 @@ export class Config {
     this.port = v.port;
     this.host = v.host;
     this.logLevel = v.logLevel;
-    this.trustProxyHops = v.trustProxyHops;
+    this.trustedProxies = v.trustedProxies;
     this.tls = v.tls;
     this.audit = v.audit;
     this.bodyLimit = v.bodyLimit;
@@ -60,7 +60,7 @@ export class Config {
       port: r.port('PORT', 3019),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
-      trustProxyHops: parseTrustProxyHops(r),
+      trustedProxies: parseTrustedProxies(r),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
       bodyLimit: r.integer('BODY_LIMIT', 262_144, { min: 16_384 }),

@@ -77,6 +77,11 @@ are unique per provider object.
 `audit_forward_pending`, `audit_forward_refused_status`.
 
 ## Logging / tracing
+
+Request lines name the route (`req.url` is its pattern, with generated ids filled in), never the URL: no query string,
+address, search term or token. Error texts lose credentials, path and query of URLs, e-mail addresses and quoted JSON
+input (service-core `LogFields`).
+
 Fastify request logs with request id and trace context; `authorization`, card data and client
 secrets are never logged (card data never reaches this service).
 
