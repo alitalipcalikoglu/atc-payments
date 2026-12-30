@@ -35,3 +35,10 @@ test('contract: outbound URLs are https unless ALLOW_INSECURE_URLS=true; PORT 0 
   assert.deepEqual(roles, ['readwrite', 'admin']);
   assert.throws(() => Config.fromEnv({ ...strict, PAYMENTS_API_KEYS: `a:${'a'.repeat(40)}:owner` }), /must be one of/);
 });
+
+test('Config: TRUST_PROXY_HOPS counts the proxies in front, a leftover TRUST_PROXY stops the start', () => {
+  const load = (/** @type {Record<string, string>} */ o) => Config.fromEnv(testEnv(o));
+  assert.equal(load({}).trustProxyHops, 0);
+  assert.equal(load({ TRUST_PROXY_HOPS: '2' }).trustProxyHops, 2);
+  for (const [name, value] of [['TRUST_PROXY', 'true'], ['TRUST_PROXY', 'false'], ['TRUST_PROXY_HOPS', '11'], ['TRUST_PROXY_HOPS', 'true']]) assert.throws(() => load({ [name]: value }), ConfigError);
+});

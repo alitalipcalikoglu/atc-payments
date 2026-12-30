@@ -86,12 +86,11 @@ export class PaymentsApi {
     const { config } = this;
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...requestOptions({ logger: this.logger, logLevel: config.logLevel }),
-      trustProxy: config.trustProxy,
+      ...requestOptions({ trustProxyHops: config.trustProxyHops, logger: this.logger, logLevel: config.logLevel }),
       bodyLimit: config.bodyLimit,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
     });
-    registerRequestContext(app, { trustProxy: config.trustProxy });
+    registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
     app.decorateRequest('apiKey', /** @type {any} */ (null));
     app.setErrorHandler(createErrorHandler(PaymentError));
     app.addHook('onSend', AuditClient.hook(/** @type {any} */ (this.audit)));

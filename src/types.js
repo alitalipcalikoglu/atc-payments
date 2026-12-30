@@ -25,7 +25,7 @@
  * @property {number} port
  * @property {string} host
  * @property {string} logLevel
- * @property {boolean} trustProxy
+ * @property {number} trustProxyHops  Reverse proxies in front of this service; 0 = none.
  * @property {{ certPath: string, keyPath: string }|null} tls
  * @property {{ url: string, apiKey: string }|null} audit
  * @property {number} bodyLimit
