@@ -21,21 +21,21 @@ async function setup(env = {}) {
   }
   /** @type {string[]} */ const sent = [];
   const state = { refuse: (/** @type {any} */ _e) => false };
-  const publisher = /** @type {any} */ ({ publish: async (/** @type {any} */ e) => { if (state.refuse(e)) throw new Error('503 from the target'); sent.push(`${e.subject === ids[0] ? 'a' : 'b'}:${e.type}`); } });
+  const publisher = /** @type {any} */ ({ send: async (/** @type {any} */ e) => { if (state.refuse(e)) throw new Error('503 from the target'); sent.push(`${e.data.id === ids[0] ? 'a' : 'b'}:${e.type}`); } });
   return { ...t, clock, ids, sent, state, publisher };
 }
 
 test('outbox: the events of one payment stay in order through a retry while other payments go on', async () => {
   const t = await setup();
   const [a] = t.ids;
-  t.state.refuse = (e) => e.subject === a && e.type === 'payment.created';
-  await t.service.publishDue(t.publisher);
+  t.state.refuse = (e) => e.data.id === a && e.type === 'payment.created';
+  await t.outbox.publishDue(t.publisher);
   assert.deepEqual(t.sent, [], 'the pass ends at the first failure');
-  await t.service.publishDue(t.publisher);
+  await t.outbox.publishDue(t.publisher);
   assert.deepEqual(t.sent, ['b:payment.created', 'b:payment.succeeded'], 'a:payment.succeeded waits behind its payment.created');
   t.state.refuse = () => false;
   t.clock.advance(5_000);
-  await t.service.publishDue(t.publisher);
+  await t.outbox.publishDue(t.publisher);
   assert.deepEqual(t.sent.slice(2), ['a:payment.created', 'a:payment.succeeded']);
   await t.app.close();
 });
@@ -43,7 +43,7 @@ test('outbox: the events of one payment stay in order through a retry while othe
 test('outbox: dead events are listed, requeued by seq or all, audited routes need the right key, and old ones are pruned', async () => {
   const t = await setup({ OUTBOX_MAX_ATTEMPTS: '1' });
   t.state.refuse = () => true;
-  for (let i = 0; i < 4; i++) await t.service.publishDue(t.publisher);
+  for (let i = 0; i < 4; i++) await t.outbox.publishDue(t.publisher);
   assert.deepEqual(t.service.stats().outbox, { pending: 0, dead: 4 });
   const get = (/** @type {string} */ q = '', key = READ_KEY) => t.app.inject({ url: `/v1/outbox/dead${q}`, headers: headers(key) });
   const requeue = (/** @type {any} */ payload, key = WRITE_KEY) => t.app.inject({ method: 'POST', url: '/v1/outbox/dead/requeue', headers: headers(key), payload });
@@ -60,12 +60,12 @@ test('outbox: dead events are listed, requeued by seq or all, audited routes nee
   assert.equal((await get('?cursor=nonsense')).statusCode, 400);
   assert.deepEqual((await requeue({ seqs: [e.seq, 999_999] })).json(), { requeued: 1 });
   t.state.refuse = () => false;
-  await t.service.publishDue(t.publisher);
+  await t.outbox.publishDue(t.publisher);
   assert.deepEqual([t.sent, t.service.stats().outbox], [['a:payment.created'], { pending: 0, dead: 3 }]);
   assert.deepEqual((await requeue({ all: true })).json(), { requeued: 3 });
   assert.deepEqual((await requeue({ all: true })).json(), { requeued: 0 });
   t.state.refuse = () => true;
-  for (let i = 0; i < 3; i++) await t.service.publishDue(t.publisher);
+  for (let i = 0; i < 3; i++) await t.outbox.publishDue(t.publisher);
   assert.equal(t.service.stats().outbox.dead, 3);
   t.clock.advance(29 * 86_400_000);
   assert.equal(t.service.maintain().outbox, 0);

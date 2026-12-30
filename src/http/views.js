@@ -55,7 +55,7 @@ export class Views {
     return { seq: Number(l.seq), paymentId: l.payment_id, kind: l.kind, amount: Number(l.amount), currency: l.currency, ref: l.ref, at: Views.iso(l.at) };
   }
 
-  /** A dead outbox event. @param {import('../types.js').OutboxRow} e */
+  /** A dead outbox event. @param {import('@atc-web/atc-service-core/outbox').OutboxRow} e */
   static deadEvent(e) {
     return { seq: Number(e.seq), type: e.type, subject: e.subject, data: JSON.parse(e.data), attempts: Number(e.attempts), lastError: e.last_error, createdAt: Views.iso(e.created_at), deadAt: Views.iso(e.dead_at) };
   }

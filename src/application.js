@@ -1,14 +1,12 @@
-import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { AuditClient, AuditOutbox } from '@atc-web/atc-service-core/audit';
+import { EventPublisher, WebhookOutClient } from '@atc-web/atc-service-core/events';
 import { Lifecycle } from '@atc-web/atc-service-core/lifecycle';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Config } from './config.js';
-import { DurableAudit } from './audit/durable-audit.js';
 import { Database } from './db.js';
-import { EventPublisher } from './events/event-publisher.js';
 import { PaymentService } from './domain/payment-service.js';
 import { PaymentsApi } from './http/payments-api.js';
 import { StripeClient } from './net/stripe-client.js';
-import { WebhookPublisher } from './net/webhook-publisher.js';
 import { PaymentStore } from './store/payment-store.js';
 
 /** Composition root: wires configuration, storage, provider and HTTP, runs the outbox, alerts, payout sync and retention, owns the lifecycle. */
@@ -25,20 +23,19 @@ export class Application {
     this.db = new Database(config.dbPath, { backupDir: config.dbBackupDir });
     this.store = new PaymentStore(this.db);
     // Money events must not be lost to a crash: outbox table first, network later.
-    this.audit = new DurableAudit({ AuditClient, target: config.audit, store: this.store, retentionDays: config.limits.eventRetentionDays });
+    this.audit = new AuditClient({ target: config.audit, outbox: new AuditOutbox(this.db, { table: 'audit_outbox', retentionMs: config.limits.eventRetentionDays * 86_400_000 }) });
     const { stripe } = config;
     this.ops = new EventPublisher({ source: 'atc-payments', target: config.webhookOut });
+    this.outbox = PaymentService.createOutbox(this.db, { config, ops: this.ops });
     this.service = new PaymentService({
-      config, store: this.store, audit: this.audit, ops: this.ops,
+      config, store: this.store, outbox: this.outbox, audit: this.audit, ops: this.ops,
       stripe: stripe.secretKey ? new StripeClient({ secretKey: stripe.secretKey, apiUrl: stripe.apiUrl, timeoutMs: stripe.timeoutMs }) : null,
     });
-    this.publisher = config.webhookOut ? new WebhookPublisher(config.webhookOut) : null;
+    this.webhookOut = config.webhookOut ? new WebhookOutClient(config.webhookOut) : null;
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;
     /** @type {NodeJS.Timeout[]} */
     this.timers = [];
-    /** @type {Promise<unknown>} */
-    this.publishing = Promise.resolve();
     /** @type {Promise<unknown>} */
     this.syncing = Promise.resolve();
     /** @type {(reason: string) => Promise<void>} */
@@ -63,6 +60,7 @@ export class Application {
     const app = await new PaymentsApi({ config, audit: this.audit, ops: this.ops, service: this.service, db: this.db, version: this.version }).build();
     this.app = app;
     this.service.logger = app.log;
+    this.outbox.logger = app.log;
     const stale = this.store.idemClearStale();
     if (stale) app.log.warn({ keys: stale }, 'released idempotency keys of requests cut off by a restart');
     const maintain = () => {
@@ -72,12 +70,6 @@ export class Application {
       } catch (err) { app.log.error({ err }, 'payments retention failed'); }
     };
     maintain();
-    let busy = false;
-    const publish = () => {
-      if (busy || !this.publisher) return;
-      busy = true;
-      this.publishing = this.service.publishDue(this.publisher).catch((err) => app.log.error({ err }, 'outbox delivery failed')).finally(() => { busy = false; });
-    };
     const alerts = () => {
       try {
         const r = this.service.alerts();
@@ -97,7 +89,7 @@ export class Application {
       steps: [
         () => { for (const t of this.timers) clearInterval(t); },
         () => this.app?.close(),
-        () => this.publishing,
+        () => this.outbox.stop(),
         () => this.syncing,
         () => this.ops.close(),
         async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; it stays in audit_outbox for the next start'); },
@@ -110,9 +102,10 @@ export class Application {
     this.ops.logger = app.log;
     this.audit.start();
     await app.listen({ port: config.port, host: config.host });
-    app.log.info({ tls: config.tls !== null, provider: this.service.enabled ? 'stripe' : 'disabled', webhooks: config.stripe.webhookSecret !== null, webhookOut: this.publisher !== null }, config.tls ? 'serving HTTPS' : 'serving plain HTTP, terminate TLS at a reverse proxy');
+    app.log.info({ tls: config.tls !== null, provider: this.service.enabled ? 'stripe' : 'disabled', webhooks: config.stripe.webhookSecret !== null, webhookOut: this.webhookOut !== null }, config.tls ? 'serving HTTPS' : 'serving plain HTTP, terminate TLS at a reverse proxy');
     if (process.send) process.send('ready'); // PM2 wait_ready
-    this.timers.push(setInterval(publish, config.limits.outboxMs), setInterval(maintain, Application.MAINTAIN_MS), setInterval(alerts, Application.ALERT_MS));
+    if (this.webhookOut) this.outbox.start(this.webhookOut, { intervalMs: config.limits.outboxMs });
+    this.timers.push(setInterval(maintain, Application.MAINTAIN_MS), setInterval(alerts, Application.ALERT_MS));
     if (config.alerts.payoutSyncMinutes > 0) this.timers.push(setInterval(syncPayouts, config.alerts.payoutSyncMinutes * 60_000), setTimeout(syncPayouts, Application.FIRST_PAYOUT_SYNC_MS));
     for (const t of this.timers) t.unref();
   }

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { Outbox } from '@atc-web/atc-service-core/outbox';
 import { StripeSignature } from '../net/stripe-signature.js';
 import { StripeError } from '../net/stripe-client.js';
 import { PaymentStore } from '../store/payment-store.js';
@@ -58,19 +59,39 @@ export class PaymentService {
    * @param {import('../config.js').Config} deps.config
    * @param {import('../store/payment-store.js').PaymentStore} deps.store
    * @param {import('../net/stripe-client.js').StripeClient|null} deps.stripe
-   * @param {import('../audit/durable-audit.js').AuditSink} [deps.audit]
+   * @param {Outbox} deps.outbox  Events for atc-webhook-out ({@link createOutbox}).
+   * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
    * @param {{ publish: (type: string, data?: unknown) => boolean }} [deps.ops]  Operational events (best effort, unlike the outbox).
    * @param {() => number} [deps.now]
    * @param {import('../types.js').Logger} [deps.logger]
    */
-  constructor({ config, store, stripe, audit, ops, now = Date.now, logger }) {
+  constructor({ config, store, stripe, outbox, audit, ops, now = Date.now, logger }) {
     this.config = config;
     this.ops = ops ?? { publish: () => false };
     this.store = store;
     this.stripe = stripe;
+    this.outbox = outbox;
     this.audit = audit;
     this.now = now;
     this.logger = logger;
+  }
+
+  /**
+   * The outbox of this service. The events of one payment arrive in order: while one waits for its next
+   * attempt, the later ones of the same payment wait behind it. One that used up `OUTBOX_MAX_ATTEMPTS`
+   * is announced as `ops.payments.outbox_dead`.
+   * @param {import('../db.js').Database} db
+   * @param {{ config: import('../config.js').Config, ops?: { publish: (type: string, data?: unknown) => boolean }, now?: () => number }} o
+   */
+  static createOutbox(db, { config, ops, now }) {
+    return new Outbox(db, {
+      source: 'atc-payments',
+      enabled: config.webhookOut !== null,
+      maxAttempts: config.limits.outboxMaxAttempts,
+      bySubject: true,
+      now,
+      onDead: ({ error, ...e }) => ops?.publish('ops.payments.outbox_dead', { source: 'atc-payments', ...e, error: error.slice(0, 300) }),
+    });
   }
 
   get enabled() { return this.stripe !== null; }
@@ -914,38 +935,6 @@ export class PaymentService {
     });
   }
 
-  /**
-   * Deliver due outbox events. The events of one payment arrive in order: while one waits for its next
-   * attempt, the later ones of the same payment wait behind it, and those of other payments go on. A
-   * pass ends at the first failure, so an unreachable target costs one attempt per pass, not one per
-   * event. After `OUTBOX_MAX_ATTEMPTS` an event is dead: it blocks nothing, stays listed for
-   * `EVENT_RETENTION_DAYS` and can be requeued ({@link requeueDead}).
-   * @param {import('../net/webhook-publisher.js').WebhookPublisher} publisher @param {number} [limit]
-   */
-  async publishDue(publisher, limit = 50) {
-    let sent = 0;
-    for (const e of this.store.outboxDue(this.now(), limit)) {
-      try {
-        await publisher.publish(e);
-        this.store.outboxSent(e.seq, this.now());
-        sent++;
-      } catch (err) {
-        const now = this.now();
-        const error = err instanceof Error ? err.message : String(err);
-        const dead = e.attempts + 1 >= this.config.limits.outboxMaxAttempts;
-        this.store.outboxFailed(e.seq, now + Math.min(600_000, 1_000 * 2 ** e.attempts), error, dead ? now : null);
-        if (dead) this.ops.publish('ops.payments.outbox_dead', { source: 'atc-payments', seq: e.seq, type: e.type, attempts: e.attempts + 1, error: error.slice(0, 300) });
-        break;
-      }
-    }
-    return sent;
-  }
-
-  /** Give dead outbox events a new set of attempts: the named ones, or all. Returns how many were dead. @param {{ seqs?: number[], all?: boolean }} o */
-  requeueDead({ seqs, all }) {
-    return this.store.outboxRequeue(all ? null : seqs ?? [], this.now());
-  }
-
   /** Drop expired idempotency keys, old provider events, delivered and dead outbox rows, and orphans nobody has seen for as long. */
   maintain() {
     const now = this.now();
@@ -955,7 +944,7 @@ export class PaymentService {
       // The note of a setup intent guards its secret for as long as Stripe would replay it.
       idempotency: this.store.idemPrune(expired) + this.store.requestsPrune(Math.min(expired, now - 48 * 3_600_000)),
       events: this.store.eventsPrune(old),
-      outbox: this.store.outboxPrune(old),
+      outbox: this.outbox.prune(old),
       orphans: this.store.orphansPrune(old),
     };
   }
@@ -964,7 +953,7 @@ export class PaymentService {
     return {
       provider: this.enabled ? 'stripe' : 'disabled', webhooks: this.config.stripe.webhookSecret ? 'enabled' : 'disabled', webhookOut: this.config.webhookOut ? 'enabled' : 'disabled',
       byStatus: this.store.byStatus(), volume24h: this.store.volume(this.now() - 86_400_000), balance: this.store.balance(),
-      outbox: this.store.outboxStats(), currencies: this.config.limits.currencies,
+      outbox: this.outbox.stats(), currencies: this.config.limits.currencies,
       disputes: this.store.disputeCounts(), customers: this.store.customerCount(), payouts: { count: this.store.payoutCount(), syncedAt: this.payoutsSyncedAt() },
       alerts: this.alertState(),
     };
@@ -1075,9 +1064,9 @@ export class PaymentService {
     return { outcome: 'applied', paymentId: p.id, detail: 'settled refund failed later; ledger and payment reversed' };
   }
 
-  /** Queue an event for atc-webhook-out (inside the caller's transaction); nothing when it is not configured. @param {string} type @param {unknown} data @param {number} now @param {string|null} subject  The payment it is about: its events stay in order. */
+  /** Queue an event for atc-webhook-out (inside the caller's transaction); nothing when it is not configured. @param {string} type @param {object} data @param {number} now @param {string|null} subject  The payment it is about: its events stay in order. */
   #queue(type, data, now, subject) {
-    if (this.config.webhookOut) this.store.outbox(type, subject, data, now);
+    this.outbox.add(type, data, { now, subject });
   }
 
   /** @param {PaymentRow} p */

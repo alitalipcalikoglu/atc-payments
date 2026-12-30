@@ -67,8 +67,8 @@ export class PaymentsApi {
    * @param {import('../db.js').Database} deps.db
    * @param {string} deps.version
    * @param {import('../types.js').Logger} [deps.logger]
-   * @param {import('../audit/durable-audit.js').AuditSink} [deps.audit]
-   * @param {import('../events/event-publisher.js').EventPublisher} [deps.ops]
+   * @param {import('@atc-web/atc-service-core/audit').AuditClient} [deps.audit]
+   * @param {import('@atc-web/atc-service-core/events').EventPublisher} [deps.ops]
    */
   constructor({ config, audit, ops, service, db, version, logger }) {
     this.config = config;
@@ -93,7 +93,7 @@ export class PaymentsApi {
     registerRequestContext(app, { trustedProxies: config.trustedProxies });
     app.decorateRequest('apiKey', /** @type {any} */ (null));
     app.setErrorHandler(createErrorHandler(PaymentError));
-    app.addHook('onSend', AuditClient.hook(/** @type {any} */ (this.audit)));
+    app.addHook('onSend', AuditClient.hook(this.audit));
     app.setNotFoundHandler((_request, reply) => {
       reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'route not found' } });
     });
@@ -245,12 +245,10 @@ export class PaymentsApi {
     // ---- events for atc-webhook-out that used up their attempts
     api.get('/outbox/dead', { ...read, schema: { querystring: Schemas.deadQuery } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
-      const limit = q.limit ? Number(q.limit) : 50;
-      const rows = s.store.outboxDead(limit + 1, q.cursor ? Cursor.decode(q.cursor, ListCursors.isSeq).seq : undefined);
-      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ seq: last.seq }));
+      const { items, nextCursor } = s.outbox.listDead({ limit: q.limit ? Number(q.limit) : 50, cursor: q.cursor });
       return { items: items.map(Views.deadEvent), nextCursor };
     });
-    api.post('/outbox/dead/requeue', { config: { audit: AuditClient.route('atc-payments.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, ...write, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: s.requeueDead(/** @type {any} */ (request.body)) }));
+    api.post('/outbox/dead/requeue', { config: { audit: AuditClient.route('atc-payments.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, ...write, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: s.outbox.requeueDead(/** @type {any} */ (request.body)) }));
 
     // ---- customers and saved payment methods
     const cid = (/** @type {FastifyRequest} */ r) => /** @type {{ id: string }} */ (r.params).id;

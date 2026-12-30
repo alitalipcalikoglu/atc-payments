@@ -17,6 +17,7 @@ export class PaymentStore {
   /** @param {import('../db.js').Database} db */
   constructor(db) {
     const raw = db.raw;
+    this.db = db;
     this.raw = raw;
     this.stmt = {
       payment: raw.prepare('SELECT * FROM payments WHERE id = ?'),
@@ -94,22 +95,6 @@ export class PaymentStore {
       payoutCount: raw.prepare('SELECT COUNT(*) AS n FROM payouts'),
       metaGet: raw.prepare('SELECT value FROM meta WHERE key = ?'),
       metaSet: raw.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
-      outboxInsert: raw.prepare('INSERT INTO outbox (type, subject, data, created_at, next_at) VALUES (?, ?, ?, ?, ?)'),
-      outboxDue: raw.prepare(`SELECT * FROM outbox AS o WHERE sent_at IS NULL AND dead_at IS NULL AND next_at <= ?
-        AND (subject IS NULL OR NOT EXISTS (SELECT 1 FROM outbox AS e WHERE e.subject = o.subject AND e.seq < o.seq AND e.sent_at IS NULL AND e.dead_at IS NULL AND e.next_at > ?))
-        ORDER BY seq LIMIT ?`),
-      outboxSent: raw.prepare('UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE seq = ?'),
-      outboxFailed: raw.prepare('UPDATE outbox SET attempts = attempts + 1, next_at = ?, last_error = ?, dead_at = ? WHERE seq = ?'),
-      outboxStats: raw.prepare('SELECT SUM(CASE WHEN sent_at IS NULL AND dead_at IS NULL THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN dead_at IS NOT NULL THEN 1 ELSE 0 END) AS dead FROM outbox'),
-      outboxPrune: raw.prepare('DELETE FROM outbox WHERE sent_at < ? OR dead_at < ?'),
-      outboxDead: raw.prepare('SELECT * FROM outbox WHERE dead_at IS NOT NULL AND seq < ? ORDER BY seq DESC LIMIT ?'),
-      outboxRequeue: raw.prepare('UPDATE outbox SET dead_at = NULL, attempts = 0, next_at = ? WHERE dead_at IS NOT NULL AND seq = ?'),
-      outboxRequeueAll: raw.prepare('UPDATE outbox SET dead_at = NULL, attempts = 0, next_at = ? WHERE dead_at IS NOT NULL'),
-      auditInsert: raw.prepare('INSERT INTO audit_outbox (id, at, payload) VALUES (?, ?, ?)'),
-      auditPending: raw.prepare('SELECT id, at, payload FROM audit_outbox WHERE sent_at IS NULL ORDER BY at LIMIT ?'),
-      auditSent: raw.prepare('UPDATE audit_outbox SET sent_at = ? WHERE id = ?'),
-      auditPurge: raw.prepare('DELETE FROM audit_outbox WHERE sent_at IS NOT NULL AND sent_at < ?'),
-      auditBacklog: raw.prepare('SELECT COUNT(*) AS n FROM audit_outbox WHERE sent_at IS NULL'),
       byStatus: raw.prepare('SELECT status, COUNT(*) AS n FROM payments GROUP BY status'),
       volume: raw.prepare("SELECT currency, COUNT(*) AS n, SUM(amount) AS amount FROM payments WHERE created_at >= ? AND status IN ('succeeded', 'partially_refunded', 'refunded') GROUP BY currency ORDER BY currency"),
     };
@@ -119,17 +104,7 @@ export class PaymentStore {
   static wholeSecond(ms) { return Math.floor(ms / 1000) * 1000; }
 
   /** Run `fn` in one write transaction. @template T @param {() => T} fn @returns {T} */
-  tx(fn) {
-    this.raw.exec('BEGIN IMMEDIATE');
-    try {
-      const out = fn();
-      this.raw.exec('COMMIT');
-      return out;
-    } catch (err) {
-      this.raw.exec('ROLLBACK');
-      throw err;
-    }
-  }
+  tx(fn) { return this.db.transaction(fn); }
 
   /** @param {string} id @returns {PaymentRow|undefined} */
   payment(id) { return /** @type {any} */ (this.stmt.payment.get(id)); }
@@ -332,35 +307,6 @@ export class PaymentStore {
   eventsPrune(cutoff) { return Number(this.stmt.eventsPrune.run(cutoff).changes); }
   /** When the last provider webhook was recorded, or null when none ever was (retention can also empty this). */
   lastEventAt() { const t = this.stmt.lastEventAt.get()?.t; return t === null || t === undefined ? null : Number(t); }
-
-  /** @param {string} type @param {string|null} subject The payment the event is about: its events are delivered in order. @param {unknown} data @param {number} now */
-  outbox(type, subject, data, now) { this.stmt.outboxInsert.run(type, subject, JSON.stringify(data), now, now); }
-  /** Events to deliver now; one waits while an earlier event of the same subject is in backoff. @param {number} now @param {number} limit @returns {import('../types.js').OutboxRow[]} */
-  outboxDue(now, limit) { return /** @type {any} */ (this.stmt.outboxDue.all(now, now, limit)); }
-  /** @param {number} seq @param {number} now */
-  outboxSent(seq, now) { this.stmt.outboxSent.run(now, seq); }
-  /** @param {number} seq @param {number} next @param {string} error @param {number|null} deadAt Set when this was the last attempt. */
-  outboxFailed(seq, next, error, deadAt) { this.stmt.outboxFailed.run(next, error.slice(0, 500), deadAt, seq); }
-  /** Dead events, newest first. @param {number} limit @param {number} [before] seq of the previous page's last row. @returns {import('../types.js').OutboxRow[]} */
-  outboxDead(limit, before = Number.MAX_SAFE_INTEGER) { return /** @type {any} */ (this.stmt.outboxDead.all(before, limit)); }
-  /** Give dead events a new set of attempts; `null` = every one. Returns how many were dead. @param {number[]|null} seqs @param {number} now */
-  outboxRequeue(seqs, now) {
-    if (seqs === null) return Number(this.stmt.outboxRequeueAll.run(now).changes);
-    return this.tx(() => seqs.reduce((n, seq) => n + Number(this.stmt.outboxRequeue.run(now, seq).changes), 0));
-  }
-  outboxStats() { const r = this.stmt.outboxStats.get(); return { pending: Number(r?.pending ?? 0), dead: Number(r?.dead ?? 0) }; }
-  /** Delivered and dead events older than the cutoff. @param {number} cutoff */
-  outboxPrune(cutoff) { return Number(this.stmt.outboxPrune.run(cutoff, cutoff).changes); }
-
-  /** @param {string} id @param {number} at @param {string} payload */
-  auditInsert(id, at, payload) { this.stmt.auditInsert.run(id, at, payload); }
-  /** @param {number} limit @returns {{ id: string, at: number, payload: string }[]} */
-  auditPending(limit) { return /** @type {any} */ (this.stmt.auditPending.all(limit)); }
-  /** @param {string[]} ids @param {number} now */
-  auditMarkSent(ids, now) { this.tx(() => { for (const id of ids) this.stmt.auditSent.run(now, id); }); }
-  /** @param {number} cutoff */
-  auditPurge(cutoff) { return Number(this.stmt.auditPurge.run(cutoff).changes); }
-  auditBacklog() { return Number(this.stmt.auditBacklog.get()?.n ?? 0); }
 
   byStatus() { return Object.fromEntries(this.stmt.byStatus.all().map((r) => [String(r.status), Number(r.n)])); }
   /** @param {number} since */

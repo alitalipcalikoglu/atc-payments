@@ -146,20 +146,6 @@
  */
 
 /**
- * @typedef {object} OutboxRow
- * @property {number} seq
- * @property {string} type
- * @property {string|null} subject     Payment the event is about.
- * @property {string} data             JSON.
- * @property {number} created_at
- * @property {number} attempts
- * @property {number} next_at
- * @property {number|null} sent_at
- * @property {number|null} dead_at     When the last attempt failed.
- * @property {string|null} last_error
- */
-
-/**
  * @typedef {object} LedgerRow
  * @property {number} seq
  * @property {string} payment_id

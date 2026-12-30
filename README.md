@@ -113,7 +113,6 @@ src/
   store/payment-store.js      SQLite statements
   net/stripe-client.js        Stripe REST over fetch (form encoding, idempotency keys, errors)
   net/stripe-signature.js     webhook signature verification
-  net/webhook-publisher.js    events to atc-webhook-out
   http/                       PaymentsApi routes, ApiKeyAuth, Schemas, Views
 test/                         node:test suites and the fake Stripe
 ```

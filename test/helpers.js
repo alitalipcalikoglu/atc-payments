@@ -30,8 +30,9 @@ export function testService(fake, overrides = {}, o = {}) {
   const db = new Database(':memory:');
   const store = new PaymentStore(db);
   const stripe = config.stripe.secretKey ? new StripeClient({ secretKey: config.stripe.secretKey, apiUrl: config.stripe.apiUrl, timeoutMs: config.stripe.timeoutMs }) : null;
-  const service = new PaymentService({ config, store, stripe, audit: o.audit, ops: o.ops, now: o.now });
-  return { config, db, store, service };
+  const outbox = PaymentService.createOutbox(db, { config, ops: o.ops, now: o.now });
+  const service = new PaymentService({ config, store, stripe, outbox, audit: o.audit, ops: o.ops, now: o.now });
+  return { config, db, store, outbox, service };
 }
 
 /** @param {FakeStripe|null} fake @param {Record<string, string>} [overrides] @param {object} [deps] @param {{ now?: () => number, ops?: any }} [o] */

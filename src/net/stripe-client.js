@@ -1,3 +1,5 @@
+import { ResponseBody } from '@atc-web/atc-service-core/http';
+
 /** A failed Stripe call: HTTP status (0 for network/timeout), Stripe error type and code. */
 export class StripeError extends Error {
   /**
@@ -219,13 +221,14 @@ export class StripeClient {
     if (left <= 0) throw new StripeError('no time left for another Stripe call in this request', { status: 0, type: 'budget' });
     const timeoutMs = Math.ceil(Math.min(this.timeoutMs, left));
     let res;
+    let text;
     try {
       res = await this.fetch(`${this.apiUrl}${path}`, { method, headers, body, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+      text = res.ok ? await ResponseBody.text(res) : await ResponseBody.snippet(res, 1_048_576); // a card error carries the whole payment intent
     } catch (err) {
       const timeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
       throw new StripeError(timeout ? `Stripe timed out after ${timeoutMs}ms` : `Stripe unreachable: ${err instanceof Error ? err.message : String(err)}`, { status: 0 });
     }
-    const text = await res.text().catch(() => '');
     /** @type {any} */
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = null; }

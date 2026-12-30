@@ -147,13 +147,13 @@ test('outbox: delivered with stable idempotency keys, retried with backoff; rete
   await create(t, 'outbox-flow-1');
   /** @type {any[]} */ const sent = [];
   let down = true;
-  const publisher = /** @type {any} */ ({ publish: async (/** @type {any} */ e) => { if (down) throw new Error('atc-webhook-out responded 503'); sent.push({ type: e.type, key: `atc-payments:${e.seq}`, data: JSON.parse(e.data) }); } });
-  assert.equal(await t.service.publishDue(publisher), 0);
+  const publisher = /** @type {any} */ ({ send: async (/** @type {any} */ e) => { if (down) throw new Error('atc-webhook-out responded 503'); sent.push({ type: e.type, key: e.key, data: e.data }); } });
+  assert.equal(await t.outbox.publishDue(publisher), 0);
   assert.deepEqual(t.service.stats().outbox, { pending: 1, dead: 0 });
-  assert.equal(await t.service.publishDue(publisher), 0, 'waits for the backoff');
+  assert.equal(await t.outbox.publishDue(publisher), 0, 'waits for the backoff');
   down = false;
   clock.advance(1_500);
-  assert.equal(await t.service.publishDue(publisher), 1);
+  assert.equal(await t.outbox.publishDue(publisher), 1);
   assert.deepEqual([sent[0].type, sent[0].key, sent[0].data.status, sent[0].data.amount], ['payment.created', 'atc-payments:1', 'pending', 1000]);
   clock.advance(31 * 86_400_000);
   assert.deepEqual(t.service.maintain(), { idempotency: 1, events: 0, outbox: 1, orphans: 0 });
@@ -165,14 +165,14 @@ test('outbox: the last failed attempt publishes ops.payments.outbox_dead once', 
   /** @type {any[]} */ const ops = [];
   const t = testService(fake, { OUTBOX_MAX_ATTEMPTS: '2', ...WH }, { now: clock.now, ops: { publish: (/** @type {string} */ ty, /** @type {any} */ d) => ops.push([ty, d]) } });
   await create(t, 'outbox-dead-1');
-  const publisher = /** @type {any} */ ({ publish: async () => { throw new Error('atc-webhook-out responded 503'); } });
-  await t.service.publishDue(publisher);
+  const publisher = /** @type {any} */ ({ send: async () => { throw new Error('atc-webhook-out responded 503'); } });
+  await t.outbox.publishDue(publisher);
   assert.deepEqual(ops, []);
   clock.advance(5_000);
-  await t.service.publishDue(publisher);
+  await t.outbox.publishDue(publisher);
   assert.deepEqual(ops.map((/** @type {[string, any]} */ [ty, d]) => [ty, d.type, d.attempts, d.error]), [['ops.payments.outbox_dead', 'payment.created', 2, 'atc-webhook-out responded 503']]);
   clock.advance(900_000);
-  await t.service.publishDue(publisher);
+  await t.outbox.publishDue(publisher);
   assert.equal(ops.length, 1, 'a dead event is not retried and not announced again');
   assert.deepEqual(t.service.stats().outbox, { pending: 0, dead: 1 });
 });
@@ -283,24 +283,6 @@ test('disputes: funds withdrawn and reinstated are ledger entries; the balance s
   t.service.webhook(won.body, won.signature);
   assert.deepEqual(t.store.balance(), [{ currency: 'eur', charged: 1500, refunded: 0, disputed: 0, net: 1500, entries: 3 }]);
   assert.equal(t.service.get(p.id).status, 'succeeded', 'the payment state is untouched');
-});
-
-test('outbox: delivery stops at the first failing row so consumers see events in order', async () => {
-  const clock = manualClock();
-  const t = testService(fake, WH, { now: clock.now });
-  const { payment } = /** @type {any} */ ((await create(t, 'outbox-order-1')).body);
-  const ok = fake.transition(payment.provider_id, 'succeeded');
-  t.service.webhook(ok.body, ok.signature);
-  assert.deepEqual(outboxTypes(t), ['payment.created', 'payment.succeeded']);
-  /** @type {string[]} */ const sent = [];
-  let failCreated = true;
-  const publisher = /** @type {any} */ ({ publish: async (/** @type {any} */ e) => { if (failCreated && e.type === 'payment.created') throw new Error('503'); sent.push(e.type); } });
-  assert.equal(await t.service.publishDue(publisher), 0);
-  assert.deepEqual(sent, [], 'payment.succeeded waited behind the failed payment.created');
-  failCreated = false;
-  clock.advance(1_500);
-  assert.equal(await t.service.publishDue(publisher), 2);
-  assert.deepEqual(sent, ['payment.created', 'payment.succeeded']);
 });
 
 test('reconcile: the wall-clock budget cuts the window and names where to continue', async () => {

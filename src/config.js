@@ -1,5 +1,6 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
+import { WebhookOutClient } from '@atc-web/atc-service-core/events';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 /** @typedef {import('./types.js').KeyRole} KeyRole */
@@ -69,7 +70,7 @@ export class Config {
       apiKeys: Config.#parseApiKeys(r.required('PAYMENTS_API_KEYS')),
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 600, { min: 1 }),
       stripe: Config.#parseStripe(r),
-      webhookOut: Config.#parseWebhookOut(r),
+      webhookOut: WebhookOutClient.parseEnv(r, { timeoutMs: 10_000 }),
       auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       limits: {
         currencies,
@@ -108,15 +109,6 @@ export class Config {
       timeoutMs: r.integer('STRIPE_TIMEOUT_MS', 20_000, { min: 1_000, max: 80_000 }),
       toleranceSec: r.integer('WEBHOOK_TOLERANCE_SEC', 300, { min: 10, max: 3_600 }),
     };
-  }
-
-  /** @param {EnvReader} r */
-  static #parseWebhookOut(r) {
-    const url = r.url('WEBHOOK_OUT_URL');
-    const apiKey = r.optional('WEBHOOK_OUT_API_KEY');
-    if (!url && !apiKey) return null;
-    if (!url || !apiKey) throw new ConfigError('WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY must be set together');
-    return { url, apiKey, timeoutMs: r.integer('WEBHOOK_OUT_TIMEOUT_MS', 10_000, { min: 500 }) };
   }
 
   /** `id:secret:role`, the platform scheme `read|write|readwrite|admin`. @param {string} raw @returns {ApiKey[]} */
