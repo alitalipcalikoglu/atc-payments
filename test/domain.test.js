@@ -54,6 +54,44 @@ test('create: transient provider errors release the key; a retry reuses the prov
   assert.deepEqual([replay.status, replay.replayed, replay.body.error.code], [402, true, 'PROVIDER_DECLINED'], 'deterministic refusals are replayed');
 });
 
+test('webhooks: events of delayed payment methods in any order never bring a failed payment back to processing', async () => {
+  for (const gap of [60, 0]) {
+    const t = testService(fake, WH);
+    const { payment } = /** @type {any} */ ((await create(t, `late-processing-${gap}`)).body);
+    const at = Math.floor(Date.now() / 1000);
+    const processing = fake.transition(payment.provider_id, 'processing', { created: at - gap });
+    const failed = fake.transition(payment.provider_id, 'requires_payment_method', { error: 'Debit refused.', created: at });
+    assert.equal(t.service.webhook(failed.body, failed.signature).outcome, 'applied');
+    assert.equal(t.service.webhook(processing.body, processing.signature).outcome, 'ignored', `gap ${gap}`);
+    assert.deepEqual([t.service.get(payment.id).status, t.service.get(payment.id).last_error], ['pending', 'Debit refused.']);
+    assert.deepEqual(outboxTypes(t), ['payment.created', 'payment.failed']);
+    // A new attempt goes on, and the first failure delivered again late does not end it.
+    const retry = fake.transition(payment.provider_id, 'processing', { created: at + 5 });
+    assert.equal(t.service.webhook(retry.body, retry.signature).outcome, 'applied');
+    const old = fake.event('payment_intent.payment_failed', JSON.parse(failed.body).data.object, { created: at });
+    assert.equal(t.service.webhook(old.body, old.signature).outcome, 'ignored');
+    assert.equal(t.service.get(payment.id).status, 'processing');
+    // Success is final whenever it arrives.
+    const ok = fake.transition(payment.provider_id, 'succeeded', { created: at - 100 });
+    assert.equal(t.service.webhook(ok.body, ok.signature).outcome, 'applied');
+  }
+});
+
+test('webhooks: a state read from Stripe is not undone by an event from before it; a second decline in the same words is announced', async () => {
+  const t = testService(fake, WH);
+  const { payment } = /** @type {any} */ ((await create(t, 'declined-twice')).body);
+  const at = Math.floor(Date.now() / 1000);
+  const processing = fake.transition(payment.provider_id, 'processing', { created: at - 3_600 });
+  const first = fake.transition(payment.provider_id, 'requires_payment_method', { error: 'Your card was declined.', created: at - 5 });
+  await t.service.sync(payment.id);
+  assert.equal(t.service.webhook(processing.body, processing.signature).outcome, 'ignored');
+  assert.equal(t.service.webhook(first.body, first.signature).outcome, 'ignored', 'the failure the sync already announced');
+  const second = fake.transition(payment.provider_id, 'requires_payment_method', { error: 'Your card was declined.', created: at });
+  assert.equal(t.service.webhook(second.body, second.signature).outcome, 'applied');
+  await t.service.sync(payment.id);
+  assert.deepEqual(outboxTypes(t), ['payment.created', 'payment.failed', 'payment.failed']);
+});
+
 test('webhooks: signature checked, each event once, state machine enforced, ledger and outbox written', async () => {
   const clock = manualClock();
   const a = audit();

@@ -56,6 +56,8 @@
  * @property {string|null} customer_email
  * @property {string} metadata         JSON object.
  * @property {string|null} last_error
+ * @property {number} [intent_at]      Provider time (epoch ms) of the newest intent state seen; 0 = none yet.
+ * @property {string|null} [failed_charge]  Stripe charge of the attempt behind `last_error`, when there was one.
  * @property {'automatic'|'manual'} capture_method
  * @property {number|null} amount_captured  What Stripe captured (set when the payment succeeds); less than `amount` after a partial manual capture.
  * @property {string|null} customer_id      Saved customer the payment was charged to (off-session).

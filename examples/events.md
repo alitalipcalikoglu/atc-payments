@@ -5,7 +5,7 @@ With `WEBHOOK_OUT_URL` and `WEBHOOK_OUT_API_KEY` (a `publish` key), every change
 | Type | When |
 |---|---|
 | `payment.created` | Created |
-| `payment.failed` | A payment attempt failed (back to pending) |
+| `payment.failed` | A payment attempt failed (back to pending). One per attempt, also when two fail with the same message |
 | `payment.processing`, `payment.requires_capture`, `payment.succeeded`, `payment.canceled` | Status moved. `payment.canceled` carries `cancellationReason` (`automatic` = an authorisation nobody captured within seven days) |
 | `payment.disputed` | Stripe sent a `charge.dispute.*` event for the payment; data has `id` and `dispute` (`id`, `status`, `reason`, `amount`, `currency`, `event`). The payment's state does not change |
 | `payment.refunded` | Fully refunded |

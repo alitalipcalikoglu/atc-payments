@@ -16,6 +16,6 @@ pending ──► processing ──► succeeded ──► partially_refunded �
 | `succeeded` | `succeeded` (then refund states) |
 | `canceled` | `canceled` |
 
-Moves come from webhooks, `POST …/sync`, `POST …/capture`, `POST …/cancel` and refunds. A move the table does not allow is refused and recorded as `ignored` (for example a late `processing` event after `succeeded`), so out-of-order deliveries cannot move a payment backwards. `canceled` is final.
+Moves come from webhooks, `POST …/sync`, `POST …/capture`, `POST …/cancel` and refunds. A move the table does not allow is refused and recorded as `ignored` (for example a late `processing` event after `succeeded`), so out-of-order deliveries cannot move a payment backwards. Between `pending` and `processing`, where both directions are allowed, Stripe's event time decides: an event older than the state already applied is `ignored`. `canceled` is final.
 
 One exception moves a paid payment back, and only through refund rows, never through a provider status: a refund Stripe reports as **failed after it succeeded** is reversed, and the payment is derived again from the refunds that still stand (`refunded` → `partially_refunded` or `succeeded`; see [Refunds](refunds.md)). `refunded` is therefore final unless the bank hands money back.

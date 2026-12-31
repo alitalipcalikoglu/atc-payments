@@ -31,7 +31,8 @@ export class PaymentStore {
       byProvider: raw.prepare('SELECT * FROM payments WHERE provider_id = ?'),
       insertPayment: raw.prepare(`INSERT INTO payments (id, provider_id, status, provider_status, amount, currency, description, customer_email, metadata, capture_method, customer_id, payment_method_id, created_by, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-      setStatus: raw.prepare('UPDATE payments SET status = ?, provider_status = ?, last_error = ?, updated_at = ? WHERE id = ?'),
+      setStatus: raw.prepare('UPDATE payments SET status = ?, provider_status = ?, last_error = ?, failed_charge = ?, updated_at = ? WHERE id = ?'),
+      setIntentAt: raw.prepare('UPDATE payments SET intent_at = MAX(intent_at, ?) WHERE id = ?'),
       setCaptured: raw.prepare('UPDATE payments SET amount_captured = ?, updated_at = ? WHERE id = ?'),
       createdSince: raw.prepare('SELECT COUNT(*) AS n FROM payments WHERE created_at >= ?'),
       customer: raw.prepare('SELECT * FROM customers WHERE id = ?'),
@@ -183,8 +184,10 @@ export class PaymentStore {
     if (q.before) { where.push('(created_at < ? OR (created_at = ? AND id < ?))'); args.push(q.before.at, q.before.at, q.before.id); }
     return /** @type {any} */ (this.raw.prepare(`SELECT * FROM customers ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`).all(...args, q.limit));
   }
-  /** @param {string} id @param {string} status @param {string|null} providerStatus @param {string|null} error @param {number} now */
-  setStatus(id, status, providerStatus, error, now) { this.stmt.setStatus.run(status, providerStatus, error, now, id); }
+  /** @param {string} id @param {string} status @param {string|null} providerStatus @param {string|null} error @param {string|null} failedCharge @param {number} now */
+  setStatus(id, status, providerStatus, error, failedCharge, now) { this.stmt.setStatus.run(status, providerStatus, error, failedCharge, now, id); }
+  /** Never moves back. @param {string} id @param {number} at */
+  setIntentAt(id, at) { this.stmt.setIntentAt.run(at, id); }
   /** @param {string} id @param {string} status @param {number} refunded @param {number} now */
   setRefunded(id, status, refunded, now) { this.stmt.setRefunded.run(status, refunded, now, id); }
 

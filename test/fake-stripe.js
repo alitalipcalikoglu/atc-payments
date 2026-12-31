@@ -48,16 +48,18 @@ export class FakeStripe {
     return new Promise((r) => { this.server.closeAllConnections(); this.server.close(() => r(undefined)); });
   }
 
-  /** Move an intent to a status and return a signed `payment_intent.*` event for it. @param {string} id @param {string} status @param {{ error?: string, type?: string, reason?: string }} [o] */
+  /** Move an intent to a status and return a signed `payment_intent.*` event for it. @param {string} id @param {string} status @param {{ error?: string, type?: string, reason?: string, created?: number }} [o] */
   transition(id, status, o = {}) {
     const pi = this.intents.get(id);
+    // Every attempt is a charge of its own: processing starts one, a failure or success settles it or is one at once.
+    if (['processing', 'succeeded', 'requires_capture'].includes(status) || o.error) if (pi.status !== 'processing') pi.latest_charge = `ch_${randomBytes(12).toString('hex')}`;
     pi.status = status;
-    pi.last_payment_error = o.error ? { message: o.error, type: 'card_error' } : null;
+    pi.last_payment_error = o.error ? { message: o.error, type: 'card_error', charge: pi.latest_charge } : null;
     if (status === 'succeeded' && !pi.amount_received) pi.amount_received = pi.amount;
     if (status === 'requires_capture') pi.amount_capturable = pi.amount;
     if (status === 'canceled' && o.reason) pi.cancellation_reason = o.reason;
     const type = o.type ?? { succeeded: 'payment_intent.succeeded', processing: 'payment_intent.processing', canceled: 'payment_intent.canceled', requires_payment_method: 'payment_intent.payment_failed', requires_capture: 'payment_intent.amount_capturable_updated' }[status] ?? 'payment_intent.updated';
-    return this.event(type, pi);
+    return this.event(type, pi, { created: o.created });
   }
 
   /**
@@ -184,8 +186,8 @@ export class FakeStripe {
       if (intent) {
         const pi = this.intents.get(intent[1]);
         if (!pi) return fail(404, 'invalid_request_error', `No such payment_intent: '${intent[1]}'`, 'resource_missing');
-        // Real shape: latest_charge is only an id; refunds are read through GET /v1/refunds.
-        if (req.method === 'GET' && !intent[2]) return send(200, { ...pi, latest_charge: pi.status === 'succeeded' ? `ch_${pi.id.slice(3)}` : null });
+        // Real shape: latest_charge is only an id, of a failed attempt too; refunds are read through GET /v1/refunds.
+        if (req.method === 'GET' && !intent[2]) return send(200, { ...pi, latest_charge: pi.latest_charge ?? (pi.status === 'succeeded' ? `ch_${pi.id.slice(3)}` : null) });
         if (req.method === 'POST' && intent[2] === '/capture') {
           if (pi.status !== 'requires_capture') return remember(400, { error: { type: 'invalid_request_error', message: `You cannot capture this PaymentIntent because it has a status of ${pi.status}.`, code: 'payment_intent_unexpected_state' } });
           const take = params.amount_to_capture ? Number(params.amount_to_capture) : pi.amount;

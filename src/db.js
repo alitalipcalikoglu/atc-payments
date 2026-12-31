@@ -260,6 +260,11 @@ export class Database extends CoreDatabase {
     -- hands the same seqs out again. Existing rows keep the key they may already have been sent with.
     ALTER TABLE outbox ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
     UPDATE outbox SET event_id = CAST(seq AS TEXT);
+
+    -- The provider time of the last intent state applied, and the charge behind last_error: events
+    -- arrive in any order, and two attempts can fail with the same words.
+    ALTER TABLE payments ADD COLUMN intent_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE payments ADD COLUMN failed_charge TEXT;
     `,
   ];
 }

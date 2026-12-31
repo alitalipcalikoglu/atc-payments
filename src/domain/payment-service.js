@@ -877,7 +877,7 @@ export class PaymentService {
     if (!/^evt_[A-Za-z0-9]{6,}$/.test(eventId) || !type) throw new PaymentError('INVALID_ARGUMENT', 'webhook body is not a Stripe event');
     if (this.store.eventSeen(eventId)) return { id: eventId, type, outcome: 'duplicate' };
     const obj = event.data?.object ?? {};
-    const actor = { eventId, type };
+    const actor = { eventId, type, at: Number(event.created) > 0 ? Number(event.created) * 1000 : PaymentStore.wholeSecond(this.now()) };
     /** @type {{ outcome: 'applied'|'ignored'|'unknown', paymentId: string|null, detail: string|null }} */
     let r = { outcome: 'ignored', paymentId: null, detail: 'event type not handled' };
     if (type.startsWith('payment_intent.') && obj.object === 'payment_intent') {
@@ -896,7 +896,7 @@ export class PaymentService {
       const p = this.store.byProvider(String(obj.payment_intent ?? ''));
       if (!p) r = { outcome: 'unknown', paymentId: null, detail: 'dispute of a payment not created through this service' };
       else {
-        r = this.#applyDispute(p, obj, actor, Number(event.created) > 0 ? Number(event.created) * 1000 : PaymentStore.wholeSecond(this.now()));
+        r = this.#applyDispute(p, obj, actor, actor.at);
       }
     } else if (type.startsWith('refund.') && obj.object === 'refund') {
       const a = this.#applyProviderRefund(obj, actor);
@@ -967,20 +967,33 @@ export class PaymentService {
   }
 
   /**
-   * Apply a PaymentIntent's provider status. Refused transitions are reported, not applied.
-   * @param {PaymentRow} p @param {any} intent @param {{ eventId: string, type: string }|null} source
+   * Apply a PaymentIntent's provider status. Refused transitions are reported, not applied. Stripe
+   * delivers events in any order: one older than what was seen moves nothing between `pending` and
+   * `processing` (the states behind them are final or guarded by the state machine). Of two events of
+   * one second, the failure of a charge comes after its processing.
+   * @param {PaymentRow} p @param {any} intent
+   * @param {{ eventId: string, type: string, at: number }|null} source  The webhook and its provider time; null: the intent was just read.
    * @returns {{ applied: boolean, detail: string|null, payment: PaymentRow }}
    */
   #applyIntent(p, intent, source) {
     const to = PaymentState.fromProvider(String(intent.status ?? ''));
     if (!to) return { applied: false, detail: `unknown provider status "${intent.status}"`, payment: p };
     const error = intent.last_payment_error?.message ? String(intent.last_payment_error.message).slice(0, 500) : null;
-    if (p.status === to && (to !== 'pending' || error === p.last_error)) return { applied: false, detail: `already ${to}`, payment: p };
+    const charge = intent.latest_charge ? String(intent.latest_charge) : null;
+    const seen = Number(p.intent_at ?? 0);
+    if (source && (to === 'pending' || to === 'processing')) {
+      const sameSecond = source.at === seen && to === 'processing' && p.last_error !== null && (charge === null || charge === p.failed_charge);
+      if (source.at < seen || sameSecond) return { applied: false, detail: 'older than the state already applied', payment: p };
+    }
+    // Our clock and Stripe's differ by less than the tolerance, or no signature would verify.
+    this.store.setIntentAt(p.id, source ? source.at : PaymentStore.wholeSecond(this.now()) - this.config.stripe.toleranceSec * 1000);
+    const again = to === 'pending' && error !== null && (charge !== null && p.failed_charge !== null ? charge !== p.failed_charge : source?.type === 'payment_intent.payment_failed');
+    if (p.status === to && !again && (to !== 'pending' || error === p.last_error)) return { applied: false, detail: `already ${to}`, payment: p };
     if (!PaymentState.can(p.status, to)) return { applied: false, detail: `transition ${p.status} → ${to} not allowed`, payment: p };
     const now = this.now();
     const action = to === 'pending' && error ? 'failed' : to;
     this.store.tx(() => {
-      this.store.setStatus(p.id, to, String(intent.status), to === 'pending' ? error : null, now);
+      this.store.setStatus(p.id, to, String(intent.status), to === 'pending' ? error : null, to === 'pending' && error ? charge : null, now);
       if (to === 'succeeded') {
         // What Stripe actually captured; equal to `amount` unless a manual capture took less.
         const received = Number(intent.amount_received);
