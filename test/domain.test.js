@@ -154,7 +154,7 @@ test('outbox: delivered with stable idempotency keys, retried with backoff; rete
   down = false;
   clock.advance(1_500);
   assert.equal(await t.outbox.publishDue(publisher), 1);
-  assert.deepEqual([sent[0].type, sent[0].key, sent[0].data.status, sent[0].data.amount], ['payment.created', 'atc-payments:1', 'pending', 1000]);
+  assert.deepEqual([sent[0].type, /^atc-payments:[0-9a-f-]{36}$/.test(sent[0].key), sent[0].data.status, sent[0].data.amount], ['payment.created', true, 'pending', 1000]);
   clock.advance(31 * 86_400_000);
   assert.deepEqual(t.service.maintain(), { idempotency: 1, events: 0, outbox: 1, orphans: 0 });
   assert.equal(StripeSignature.verify(undefined, '', 'x', { nowSec: 0, toleranceSec: 1 }).ok, false);

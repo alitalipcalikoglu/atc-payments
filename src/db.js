@@ -255,5 +255,11 @@ export class Database extends CoreDatabase {
     CREATE INDEX provider_requests_setup ON provider_requests (last_sent_at) WHERE kind = 'setup';
     CREATE INDEX orphan_intents_payment ON orphan_intents (payment_id);
     `,
+    `
+    -- v1.50. The idempotency key at atc-webhook-out is a random id, not the seq: a restored database
+    -- hands the same seqs out again. Existing rows keep the key they may already have been sent with.
+    ALTER TABLE outbox ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
+    UPDATE outbox SET event_id = CAST(seq AS TEXT);
+    `,
   ];
 }

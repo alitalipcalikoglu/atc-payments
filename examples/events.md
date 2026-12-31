@@ -15,10 +15,10 @@ With `WEBHOOK_OUT_URL` and `WEBHOOK_OUT_API_KEY` (a `publish` key), every change
 | `webhook.silent` | Payments were created in the last `WEBHOOK_SILENCE_MINUTES` but no Stripe webhook arrived (once per silence); data has `lastWebhookAt`, `paymentsCreated`, `silenceMinutes` |
 
 ```json
-{ "type": "payment.succeeded", "data": { "id": "pay_…", "status": "succeeded", "amount": 2500, "currency": "eur", "amountRefunded": 0, "amountCaptured": 2500, "captureMethod": "automatic", "customerId": null, "metadata": { "order": "1042" }, "providerId": "pi_…" }, "idempotencyKey": "atc-payments:17" }
+{ "type": "payment.succeeded", "data": { "id": "pay_…", "status": "succeeded", "amount": 2500, "currency": "eur", "amountRefunded": 0, "amountCaptured": 2500, "captureMethod": "automatic", "customerId": null, "metadata": { "order": "1042" }, "providerId": "pi_…" }, "idempotencyKey": "atc-payments:0b6c1f1e-5a0e-4c0e-9d53-3f0f7f6f2a11" }
 ```
 
-Events are written to an outbox in the same transaction as the change and delivered every `OUTBOX_MS` (2 s), with exponential backoff on failure (1 s doubling, at most 10 min) up to `OUTBOX_MAX_ATTEMPTS`. Order is kept per payment: `payment.succeeded` is never sent before that payment's `payment.created`, because the later events of a payment wait while an earlier one is being retried. Other payments go on. A dead event, past `OUTBOX_MAX_ATTEMPTS`, blocks nothing; it can be listed and requeued ([Dead events](dead-events.md)). The idempotency key makes a repeated delivery a no-op in atc-webhook-out. `/v1/stats` shows `outbox.pending` and `outbox.dead`.
+Events are written to an outbox in the same transaction as the change and delivered every `OUTBOX_MS` (2 s), with exponential backoff on failure (1 s doubling, at most 10 min) up to `OUTBOX_MAX_ATTEMPTS`. Order is kept per payment: `payment.succeeded` is never sent before that payment's `payment.created`, because the later events of a payment wait while an earlier one is being retried. Other payments go on. A dead event, past `OUTBOX_MAX_ATTEMPTS`, blocks nothing; it can be listed and requeued ([Dead events](dead-events.md)). The idempotency key (`atc-payments:` plus a random id stored with the event, so a restored database never repeats a key) makes a repeated delivery a no-op in atc-webhook-out. `/v1/stats` shows `outbox.pending` and `outbox.dead`.
 
 Without atc-webhook-out configured, nothing is queued.
 

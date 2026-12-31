@@ -29,6 +29,6 @@ Each gets a new set of attempts and goes out with the next pass, in `seq` order.
 ## Pitfalls
 
 - Send either `seqs` (at most 500) or `all: true`; anything else is `400 VALIDATION_FAILED`.
-- The idempotency key towards atc-webhook-out stays `atc-payments:<seq>`, so an event it had accepted after all is not fanned out twice.
+- The idempotency key towards atc-webhook-out stays the same (`atc-payments:<event id>`), so an event it had accepted after all is not fanned out twice.
 - Later events of the same payment may have been delivered while this one was dead: a consumer can now see `payment.created` after `payment.succeeded`. Read the payment (`GET /v1/payments/:id`) when the order matters.
 - Dead events are deleted `EVENT_RETENTION_DAYS` (30) after their last attempt.

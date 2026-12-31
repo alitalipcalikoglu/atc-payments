@@ -9,7 +9,7 @@ const check = (/** @type {Database} */ db, /** @type {string} */ table) => Strin
 
 test('schema: the current version has the widened status and ledger kind constraints and every table', () => {
   const db = new Database(':memory:');
-  assert.equal(db.schemaVersion, 6);
+  assert.equal(db.schemaVersion, 7);
   assert.match(check(db, 'payments'), /'requires_capture'/);
   assert.match(check(db, 'ledger'), /'refund_reversal'/);
   const tables = db.raw.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_migrations%' ORDER BY name").all().map((r) => r.name);
@@ -42,7 +42,7 @@ test('schema: upgrading a populated v3 database keeps rows and foreign keys and 
   old.close();
   try {
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 6);
+    assert.equal(db.schemaVersion, 7);
     assert.deepEqual(db.raw.prepare('PRAGMA foreign_key_check').all(), []);
     assert.equal(/** @type {any} */ (db.raw.prepare('PRAGMA integrity_check').get()).integrity_check, 'ok');
     const p = /** @type {any} */ (db.raw.prepare("SELECT * FROM payments WHERE id = 'pay_old'").get());
@@ -59,7 +59,7 @@ test('schema: upgrading a populated v3 database keeps rows and foreign keys and 
     db.close();
     // A second open is a no-op.
     const again = new Database(path);
-    assert.equal(again.schemaVersion, 6);
+    assert.equal(again.schemaVersion, 7);
     again.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -78,7 +78,7 @@ test('schema: version 5 gives the events of an older outbox their payment and le
   old.close();
   try {
     const db = new Database(path);
-    assert.deepEqual(db.raw.prepare('SELECT subject, dead_at FROM outbox ORDER BY seq').all().map((r) => [r.subject, r.dead_at]), [['pay_a', null], ['pay_a', null], [null, null]]);
+    assert.deepEqual(db.raw.prepare('SELECT subject, dead_at, event_id FROM outbox ORDER BY seq').all().map((r) => [r.subject, r.dead_at, r.event_id]), [['pay_a', null, '1'], ['pay_a', null, '2'], [null, null, '3']], 'version 7 keeps the key an event may already have been sent with');
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
