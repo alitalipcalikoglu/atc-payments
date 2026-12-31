@@ -9,7 +9,7 @@ A chargeback gives a few days to answer. When an open dispute (`needs_response`,
 | Channel | What |
 |---|---|
 | outbox | `dispute.evidence_due` with `dispute` (`id`, `status`, `reason`, `amount`, `currency`, `evidenceDueBy`) and `payment.id` |
-| ops | `ops.payments.dispute_due`, same data |
+| ops | `ops.payments.dispute_due`, same data, with the dispute's id as `subject` and `evidenceDueBy` at the top |
 | metric | `payments_disputes_due_soon` = open disputes inside the window (a count, not once) |
 
 The dispute itself shows it: `GET /v1/disputes?open=true` answers `dueSoon: true` and `dueWarnedAt`; the console's **Disputes** page shows a *due soon* badge. Submitting the evidence or accepting the dispute takes it out of the window (`dueSoon` false, metric down). A dispute that arrives already inside the window is warned about on the next pass.
@@ -33,7 +33,7 @@ If the service stops between Stripe's answer and its own write, the payment row 
 | Channel | What |
 |---|---|
 | outbox | `payment.orphaned` with `providerId`, `paymentId` (the id its metadata names), `status`, `amount`, `currency`, `createdAt` |
-| ops | `ops.payments.orphan_intent`, same data |
+| ops | `ops.payments.orphan_intent`, same data, with the `providerId` as `subject` |
 | metric | `payments_orphan_intents` |
 
 Repair it with a reconciliation over that time ([Finding and cleaning up payments](search-anonymize-reconcile.md#reconcile-with-stripe)): `"repair": true` creates the payment from what Stripe has. Only intents carrying this service's metadata count, and only once they hold or moved money (`processing`, `requires_capture`, `succeeded`); an unpaid intent without a row is harmless.
@@ -46,6 +46,7 @@ payments_disputes_due_soon > 0
 
 ## Pitfalls
 
+- atc-status raises one alert per type and `subject`: two disputes are two alerts and two mails, the same dispute again only a count.
 - All alerts are once-per-condition on purpose; the metrics are the continuous signal. Page on the metrics, use the events to notify people.
 - The `ops.*` path is best effort (in-memory publisher); the outbox event is durable and ordered with the payment events.
 - Retention (`EVENT_RETENTION_DAYS`) removes old provider events; after a long quiet period `lastWebhookAt` can be null again. That is still "no webhook in the window", which is what the alert asks.

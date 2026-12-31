@@ -27,8 +27,8 @@ Without atc-webhook-out configured, nothing is queued.
 | Event | When | Data |
 |---|---|---|
 | `ops.payments.outbox_dead` | An outbox event failed its last attempt (`OUTBOX_MAX_ATTEMPTS`) and will not be retried | `source`, `seq`, `type`, `attempts`, `error` |
-| `ops.payments.dispute_due` | Same moment as `dispute.evidence_due` | `source`, `dispute`, `payment` |
-| `ops.payments.orphan_intent` | Same moment as `payment.orphaned` | `source`, `providerId`, `paymentId`, `status`, `amount`, `currency`, `createdAt` |
+| `ops.payments.dispute_due` | Same moment as `dispute.evidence_due` | `source`, `subject` (the dispute's id), `evidenceDueBy`, `dispute`, `payment` |
+| `ops.payments.orphan_intent` | Same moment as `payment.orphaned` | `source`, `subject` (the `providerId`), `providerId`, `paymentId`, `status`, `amount`, `currency`, `createdAt` |
 | `ops.payments.webhook_silent` | Same moment as `webhook.silent` | `source`, `lastWebhookAt`, `paymentsCreated`, `silenceMinutes` |
 
 The outbox itself is durable; this alert is not: it goes through an in-memory publisher that may itself fail when atc-webhook-out is the thing that is down. The durable signal is `payments_outbox_pending{state="dead"}` on `/metrics` and `outbox.dead` in `/v1/stats`; alert on those too. A dead event stays listed for `EVENT_RETENTION_DAYS` and is not retried automatically; see [Dead events](dead-events.md).

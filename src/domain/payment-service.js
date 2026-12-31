@@ -747,7 +747,7 @@ export class PaymentService {
         this.store.disputeWarned(d.id, now);
         const data = { dispute: { id: d.id, status: d.status, reason: d.reason, amount: d.amount, currency: d.currency, evidenceDueBy: new Date(Number(d.evidence_due_by)).toISOString() }, payment: { id: d.payment_id } };
         this.#queue('dispute.evidence_due', data, now, d.payment_id);
-        this.ops.publish('ops.payments.dispute_due', { source: 'atc-payments', ...data });
+        this.ops.publish('ops.payments.dispute_due', { source: 'atc-payments', subject: d.id, evidenceDueBy: data.dispute.evidenceDueBy, ...data });
       });
       disputesWarned++;
     }
@@ -775,7 +775,7 @@ export class PaymentService {
       this.store.tx(() => {
         const data = { providerId: o.provider_id, paymentId: o.payment_id, status: o.status, amount: o.amount, currency: o.currency, createdAt: new Date(o.provider_created).toISOString() };
         this.#queue('payment.orphaned', data, now, o.payment_id);
-        this.ops.publish('ops.payments.orphan_intent', { source: 'atc-payments', ...data });
+        this.ops.publish('ops.payments.orphan_intent', { source: 'atc-payments', subject: o.provider_id, ...data });
         this.store.orphanAlerted(o.provider_id, now);
       });
       orphansAlerted++;

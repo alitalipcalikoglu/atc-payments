@@ -38,6 +38,8 @@ test('dispute.evidence_due: warned once per open dispute inside DISPUTE_WARN_HOU
   assert.equal(due.length, 1);
   assert.deepEqual([due[0][1].dispute.id, due[0][1].dispute.status, due[0][1].payment.id, typeof due[0][1].dispute.evidenceDueBy], [dp.id, 'needs_response', p.id, 'string']);
   assert.deepEqual(o.buffer.map((e) => e.type), ['ops.payments.dispute_due']);
+  const warned = /** @type {any} */ (o.buffer[0]).data;
+  assert.deepEqual([warned.subject, warned.evidenceDueBy], [warned.dispute.id, warned.dispute.evidenceDueBy], 'names the dispute where the alert hub looks');
   list = (await app.inject({ url: '/v1/disputes?open=true', headers: headers(READ_KEY) })).json().items;
   assert.deepEqual([list[0].dueSoon, typeof list[0].dueWarnedAt], [true, 'string']);
   assert.match((await app.inject({ url: '/metrics', headers: headers(READ_KEY) })).body, /payments_disputes_due_soon 1\n/);

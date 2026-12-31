@@ -46,6 +46,7 @@ test('a paid intent without a payment is announced once, after the grace period,
   const [e] = events();
   assert.deepEqual([e.type, e.data.providerId, e.data.paymentId, e.data.status, e.data.amount], ['payment.orphaned', pi.id, pi.metadata.atc_payment_id, 'succeeded', 1000]);
   assert.deepEqual(ops.map((o) => o.type), ['ops.payments.orphan_intent']);
+  assert.equal(/** @type {any} */ (ops[0]).data.subject, /** @type {any} */ (ops[0]).data.providerId);
   const foreign = fake.event('payment_intent.succeeded', { ...pi, id: 'pi_foreign1', metadata: {} });
   t.service.webhook(foreign.body, foreign.signature);
   clock.advance(PaymentService.ORPHAN_GRACE_MS);
